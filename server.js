@@ -14,7 +14,7 @@ dotenv.config();
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = process.env.PORT || 3001;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
+// Gemini disabled: const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
 const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey'] });
 
 // General cache configuration
@@ -689,7 +689,7 @@ app.get('/api/peers/:ticker', handleAsync(async (req, res) => {
     res.json(result);
 }));
 
-// ─── AI Analysis (Rule-Based + Optional Gemini) ─────────────
+// ─── AI Analysis (Rule-Based) ─────────────
 app.get('/api/ai-analysis/:ticker', handleAsync(async (req, res) => {
     const ticker = req.params.ticker.toUpperCase();
     const cacheKey = `ai_analysis_${ticker}`;
@@ -723,26 +723,26 @@ app.get('/api/ai-analysis/:ticker', handleAsync(async (req, res) => {
     // Always generate rule-based analysis
     const analysis = generateAnalysis(quote, fd, fv);
 
-    // Optionally enhance with Gemini
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (apiKey && apiKey !== 'your_api_key_here') {
-        try {
-            const { GoogleGenerativeAI } = await import('@google/generative-ai');
-            const model = new GoogleGenerativeAI(apiKey).getGenerativeModel({ model: GEMINI_MODEL });
-            const prompt = `Stock: ${quote.symbol} ($${quote.price}), P/E: ${quote.trailingPE?.toFixed(1) || 'N/A'}, Margins: ${fd.profitMargins ? (fd.profitMargins * 100).toFixed(1) + '%' : 'N/A'}, Growth: ${fd.revenueGrowth ? (fd.revenueGrowth * 100).toFixed(1) + '%' : 'N/A'}. Summarise these fundamentals in 2 sentences. Use only these figures; no price target or recommendation. JSON only: {"summary":"..."}`;
-            const result = await model.generateContent(prompt);
-            const text = result.response.text();
-            const parsed = JSON.parse(text.match(/\{[\s\S]*\}/)[0]);
-            if (parsed.summary) analysis.summary = parsed.summary;
-        } catch (e) { console.warn('Gemini summary skipped:', e.message); }
-    }
+    // Gemini enhancement is disabled. Uncomment this block and GEMINI_MODEL above to restore it.
+    // const apiKey = process.env.GEMINI_API_KEY;
+    // if (apiKey && apiKey !== 'your_api_key_here') {
+    //     try {
+    //         const { GoogleGenerativeAI } = await import('@google/generative-ai');
+    //         const model = new GoogleGenerativeAI(apiKey).getGenerativeModel({ model: GEMINI_MODEL });
+    //         const prompt = `Stock: ${quote.symbol} ($${quote.price}), P/E: ${quote.trailingPE?.toFixed(1) || 'N/A'}, Margins: ${fd.profitMargins ? (fd.profitMargins * 100).toFixed(1) + '%' : 'N/A'}, Growth: ${fd.revenueGrowth ? (fd.revenueGrowth * 100).toFixed(1) + '%' : 'N/A'}. Summarise these fundamentals in 2 sentences. Use only these figures; no price target or recommendation. JSON only: {"summary":"..."}`;
+    //         const result = await model.generateContent(prompt);
+    //         const text = result.response.text();
+    //         const parsed = JSON.parse(text.match(/\{[\s\S]*\}/)[0]);
+    //         if (parsed.summary) analysis.summary = parsed.summary;
+    //     } catch (e) { console.warn('Gemini summary skipped:', e.message); }
+    // }
 
     const result = { available: true, analysis };
     if (fv) cache.set(cacheKey, result, 3600); // 1 hour
     res.json(result);
 }));
 
-// ─── Deep Research (Rule-based + optional Gemini) ────────────
+// ─── Deep Research (Rule-based) ────────────
 function fmtB(n, sym = '$') {
     if (typeof n !== 'number' || !Number.isFinite(n)) return 'N/A';
     const a = Math.abs(n), sign = n < 0 ? '-' : '';
@@ -882,7 +882,7 @@ function generateDeepResearch(quote, fd, incomeAnnual, balanceSheet, cashflow, p
     const pm = fvi.peerMultiples || {};
     const ev = fin(fvi.marketCap) ? fvi.marketCap + (fvi.totalDebt || 0) - (fvi.totalCash || 0) : null;
     const ratio = (n, d) => (fin(n) && fin(d) && d > 0 ? n / d : null);
-    const fx = (v) => (fin(v) ? `${v.toFixed(1)}x` : 'N/A');
+    const fx = (v) => (fin(v) ? `${v.toFixed(1)}×` : 'N/A');
     const valRows = [
         ['Forward P/E', 'forwardPE', ratio(price, fvi.epsForward)],
         ['EV/EBITDA', 'evEbitda', ratio(ev, fvi.ebitda)],
@@ -943,7 +943,7 @@ function generateDeepResearch(quote, fd, incomeAnnual, balanceSheet, cashflow, p
     if (moatScore >= 7) bullCats.push(`Wide competitive moat (${moatScore}/10) protects market position`);
     if (bullCats.length < 3) bullCats.push('Potential for margin expansion through operational efficiency');
 
-    if (pe != null && pe > 35) bearRisks.push(`Elevated P/E of ${pe.toFixed(1)}x limits margin of safety`);
+    if (pe != null && pe > 35) bearRisks.push(`Elevated P/E of ${pe.toFixed(1)}× limits margin of safety`);
     if (de != null && de > 100) bearRisks.push(`High D/E of ${de.toFixed(1)}% increases financial risk`);
     if (revGrowth != null && revGrowth < 0) bearRisks.push(`Revenue decline of ${fmtPct(revGrowth)} indicates deteriorating position`);
     if ((quote.beta || 1) > 1.3) bearRisks.push(`Elevated beta of ${(quote.beta || 1).toFixed(2)} amplifies downside`);
@@ -1020,23 +1020,23 @@ app.get('/api/deep-research/:ticker', handleAsync(async (req, res) => {
 
     let report = generateDeepResearch(quote, fd, incomeAnnual, balanceSheet, cashflow, peersData, statements, fv);
 
-    // Optionally enhance with Gemini
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (apiKey && apiKey !== 'your_api_key_here') {
-        try {
-            const { GoogleGenerativeAI } = await import('@google/generative-ai');
-            const model = new GoogleGenerativeAI(apiKey).getGenerativeModel({ model: GEMINI_MODEL });
-            const prompt = `Enhance this stock research report for ${quote.longName || ticker} with richer analysis. Base report: ${JSON.stringify(report)}. Return same JSON structure with improved prose for businessModel.overview, businessModel.keyInsight, verdict, bullCase.thesis, bearCase.thesis. Use only numbers that already appear in the base report; do not introduce new figures, price targets or recommendations. Return only valid JSON.`;
-            const result = await model.generateContent(prompt);
-            const text = result.response.text();
-            const enh = JSON.parse(text.match(/\{[\s\S]*\}/)[0]);
-            if (enh.businessModel?.overview) report.businessModel.overview = enh.businessModel.overview;
-            if (enh.businessModel?.keyInsight) report.businessModel.keyInsight = enh.businessModel.keyInsight;
-            if (enh.verdict) report.verdict = enh.verdict;
-            if (enh.bullCase?.thesis) report.bullCase.thesis = enh.bullCase.thesis;
-            if (enh.bearCase?.thesis) report.bearCase.thesis = enh.bearCase.thesis;
-        } catch (e) { console.log('Gemini enhancement skipped:', e.message); }
-    }
+    // Gemini enhancement is disabled. Uncomment this block and GEMINI_MODEL above to restore it.
+    // const apiKey = process.env.GEMINI_API_KEY;
+    // if (apiKey && apiKey !== 'your_api_key_here') {
+    //     try {
+    //         const { GoogleGenerativeAI } = await import('@google/generative-ai');
+    //         const model = new GoogleGenerativeAI(apiKey).getGenerativeModel({ model: GEMINI_MODEL });
+    //         const prompt = `Enhance this stock research report for ${quote.longName || ticker} with richer analysis. Base report: ${JSON.stringify(report)}. Return same JSON structure with improved prose for businessModel.overview, businessModel.keyInsight, verdict, bullCase.thesis, bearCase.thesis. Use only numbers that already appear in the base report; do not introduce new figures, price targets or recommendations. Return only valid JSON.`;
+    //         const result = await model.generateContent(prompt);
+    //         const text = result.response.text();
+    //         const enh = JSON.parse(text.match(/\{[\s\S]*\}/)[0]);
+    //         if (enh.businessModel?.overview) report.businessModel.overview = enh.businessModel.overview;
+    //         if (enh.businessModel?.keyInsight) report.businessModel.keyInsight = enh.businessModel.keyInsight;
+    //         if (enh.verdict) report.verdict = enh.verdict;
+    //         if (enh.bullCase?.thesis) report.bullCase.thesis = enh.bullCase.thesis;
+    //         if (enh.bearCase?.thesis) report.bearCase.thesis = enh.bearCase.thesis;
+    //     } catch (e) { console.log('Gemini enhancement skipped:', e.message); }
+    // }
 
     const output = { available: true, report, generatedAt: new Date().toISOString() };
     cache.set(cacheKey, output, 3600); // 1 hour
@@ -1130,9 +1130,9 @@ function generateAnalysis(quote, fd, fv = null) {
 
     // Valuation
     if (quote.trailingPE != null) {
-        if (quote.trailingPE > 40) { bearCase.push(`Premium valuation at ${quote.trailingPE.toFixed(1)}x P/E — priced for perfection`); risks.push('High valuation leaves little room for disappointment'); scoreSum += 3; }
-        else if (quote.trailingPE > 25) { risks.push(`Above-average valuation at ${quote.trailingPE.toFixed(1)}x earnings`); scoreSum += 5; }
-        else if (quote.trailingPE < 15) { bullCase.push(`Attractive valuation at just ${quote.trailingPE.toFixed(1)}x earnings`); catalysts.push('Potential for multiple expansion if growth accelerates'); scoreSum += 8; }
+        if (quote.trailingPE > 40) { bearCase.push(`Premium valuation at ${quote.trailingPE.toFixed(1)}× P/E — priced for perfection`); risks.push('High valuation leaves little room for disappointment'); scoreSum += 3; }
+        else if (quote.trailingPE > 25) { risks.push(`Above-average valuation at ${quote.trailingPE.toFixed(1)}× earnings`); scoreSum += 5; }
+        else if (quote.trailingPE < 15) { bullCase.push(`Attractive valuation at just ${quote.trailingPE.toFixed(1)}× earnings`); catalysts.push('Potential for multiple expansion if growth accelerates'); scoreSum += 8; }
         else { scoreSum += 6; }
         scoreCount++;
     }
