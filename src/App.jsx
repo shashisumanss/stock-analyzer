@@ -2,7 +2,8 @@ import { useState, useRef, useLayoutEffect } from 'react';
 import SearchBar from './components/SearchBar';
 import StockDashboard from './components/StockDashboard';
 import SectorScreener from './components/SectorScreener';
-import { AccountButton, AccountMessage, SignInDialog, Watchlist } from './components/Account';
+import { AccountButton, AccountMessage, SignInDialog } from './components/Account';
+import Watchlist from './components/Watchlist';
 
 function ClyvantaLogo({ size = 28 }) {
     return (

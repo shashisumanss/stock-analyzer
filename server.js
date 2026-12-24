@@ -17,7 +17,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = process.env.PORT || 3001;
 // Gemini disabled: const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
-const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey'] });
+const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey'], queue: { concurrency: 8 } });
 
 // General cache configuration
 const cache = new NodeCache({ stdTTL: 60, checkperiod: 120 }); // 1 min default TTL
@@ -234,8 +234,21 @@ const quantile = (arr, q) => { const s = [...arr].sort((a, b) => a - b); const p
 
 // Run async work over a list with a fixed number of requests in flight
 // One more try after a short pause, for brief upstream failures
-async function withRetry(fn) {
-    try { return await fn(); } catch { await new Promise(r => setTimeout(r, 800)); return fn(); }
+async function withRetry(fn, isFinal = () => false) {
+    try { return await fn(); } catch (err) { if (isFinal(err)) throw err; await new Promise(r => setTimeout(r, 800)); return fn(); }
+}
+
+// Yahoo rejects the whole request when it lacks one section for a company, so then ask section by section.
+// `incomplete` marks a temporary failure, as opposed to data that does not exist.
+async function getSummary(ticker, modules) {
+    const absent = (err) => /No fundamentals|not found/i.test(err?.message || '');
+    const fetchModules = (list) => withRetry(() => yahooFinance.quoteSummary(ticker, { modules: list }), absent);
+    try { return await fetchModules(modules); } catch (err) {
+        if (!absent(err)) { console.error(`quoteSummary ${ticker}:`, String(err?.message).slice(0, 200)); return { incomplete: true }; }
+    }
+    const parts = await Promise.allSettled(modules.map(m => fetchModules([m])));
+    const found = Object.assign({}, ...parts.map(p => p.value || {}));
+    return parts.some(p => p.status === 'rejected' && !absent(p.reason)) ? { ...found, incomplete: true } : found;
 }
 
 async function mapPool(items, limit, fn) {
@@ -246,6 +259,17 @@ async function mapPool(items, limit, fn) {
     return out;
 }
 
+// Many companies share the same peers, so keep each peer's statistics rather than fetching them per company
+async function getPeerStats(symbol) {
+    const key = `peer_stats_${symbol}`;
+    if (cache.has(key)) return cache.get(key);
+    return once(key, async () => {
+        const stats = await yahooFinance.quoteSummary(symbol, { modules: ['defaultKeyStatistics'] });
+        cache.set(key, stats, 6 * 3600);
+        return stats;
+    });
+}
+
 // Live peer multiples: median and interquartile range, with outliers removed
 async function getPeerMultiples(ticker, sector, industry) {
     const symbols = getPeerSymbols(ticker, sector, industry).slice(0, 10);
@@ -254,7 +278,7 @@ async function getPeerMultiples(ticker, sector, industry) {
     if (!symbols.length) return { source: 'benchmark', peers: [] };
 
     const quotes = await yahooFinance.quote(symbols, { return: 'array' }).catch(() => []);
-    const stats = await mapPool(symbols, 5, (sym) => yahooFinance.quoteSummary(sym, { modules: ['defaultKeyStatistics'] }));
+    const stats = await mapPool(symbols, 5, getPeerStats);
     const rows = symbols.map((sym, i) => {
         const q = quotes.find(x => x.symbol === sym) || {};
         const ks = stats[i]?.defaultKeyStatistics || {};
@@ -428,7 +452,7 @@ async function buildValuationInputs(ticker) {
     const modules = ['financialData', 'defaultKeyStatistics', 'summaryDetail', 'assetProfile', 'earningsTrend'];
     const [q, data, statements, riskFreeRate] = await Promise.all([
         yahooFinance.quote(ticker),
-        yahooFinance.quoteSummary(ticker, { modules }).catch(() => ({})),
+        getSummary(ticker, modules),
         getStatements(ticker, { quarterly: false }),
         getRiskFreeRate(),
     ]);
@@ -469,6 +493,7 @@ async function buildValuationInputs(ticker) {
     const peerMultiples = q.quoteType === 'EQUITY' ? await getPeerMultiples(ticker, sector, industry) : { source: 'benchmark', peers: [] };
 
     return {
+        incomplete: Boolean(data.incomplete),
         symbol: q.symbol,
         name: q.longName || q.shortName || q.symbol,
         quoteType: q.quoteType,
@@ -490,8 +515,9 @@ async function buildValuationInputs(ticker) {
         taxRate: income[0]?.taxRate ?? null,
         sbc: cv(cashflow[0]?.sbc),
         dAndA: cv(cashflow[0]?.dAndA),
-        totalDebt: cv(num(fd.totalDebt)),
-        totalCash: cv(num(fd.totalCash)),
+        // Yahoo sometimes leaves these out of the summary; without the balance sheet they would count as zero
+        totalDebt: cv(firstNum(fd.totalDebt, statements.balanceSheet[0]?.totalDebt)),
+        totalCash: cv(firstNum(fd.totalCash, statements.balanceSheet[0]?.cashAndShortTermInvestments, statements.balanceSheet[0]?.cashAndEquivalents)),
         epsTTM: num(q.epsTrailingTwelveMonths),
         epsForward: num(q.epsForward),
         bvps,
@@ -525,7 +551,7 @@ async function computeFairValue(ticker, cacheKey) {
     const assumptions = inputs.quoteType === 'EQUITY' ? defaultAssumptions(inputs) : null;
     const result = valueCompany(inputs, assumptions);
     const payload = { inputs, assumptions, result };
-    cache.set(cacheKey, payload, 3600);
+    cache.set(cacheKey, payload, inputs.incomplete ? 60 : 3600); // try again soon if data was missing
     return payload;
 }
 
@@ -986,7 +1012,7 @@ app.get('/api/deep-research/:ticker', handleAsync(async (req, res) => {
     const modules = ['financialData', 'assetProfile'];
     const [quoteRaw, data, rawStatements, fv] = await Promise.all([
         yahooFinance.quote(ticker),
-        yahooFinance.quoteSummary(ticker, { modules }).catch(() => ({})),
+        getSummary(ticker, modules),
         getStatements(ticker, { quarterly: false }),
         getFairValue(ticker).catch(() => null),
     ]);
@@ -1350,10 +1376,34 @@ async function watchlistQuotes(symbols) {
         symbol: q.symbol,
         name: q.shortName || q.longName || q.symbol,
         price: q.regularMarketPrice,
+        change: q.regularMarketChange ?? null,
         changePercent: q.regularMarketChangePercent ?? null,
         currency: q.currency || 'USD',
+        type: q.quoteType,
+        marketCap: q.marketCap ?? null,
+        fiftyTwoWeekLow: q.fiftyTwoWeekLow ?? null,
+        fiftyTwoWeekHigh: q.fiftyTwoWeekHigh ?? null,
+        trailingPE: q.trailingPE ?? null,
+        forwardPE: q.forwardPE ?? null,
+        dividendYield: Number.isFinite(q.dividendYield) ? q.dividendYield / 100 : null, // Yahoo gives percent here
     }));
 }
+
+// Fair values for a watchlist, a few at a time: each one is a full valuation when not cached
+app.post('/api/fair-values', express.json({ limit: '4kb' }), handleAsync(async (req, res) => {
+    const asked = Array.isArray(req.body?.symbols) ? req.body.symbols : [];
+    const symbols = [...new Set(asked.filter(s => typeof s === 'string' && /^[A-Z0-9^][A-Z0-9.\-=^]{0,14}$/.test(s)))].slice(0, 6);
+    if (!symbols.length) return res.status(400).json({ error: 'No valid symbols' });
+    const results = await mapPool(symbols, 6, getFairValue);
+    res.json({
+        items: symbols.map((symbol, i) => {
+            const r = results[i]?.result;
+            if (!r) return { symbol, failed: true };
+            const base = r.applicable ? r.blended?.base : null;
+            return Number.isFinite(base) ? { symbol, fairValue: base, lowConfidence: r.confidence?.level === 'Low' } : { symbol, fairValue: null, reason: r.reason || 'Not enough data for a fair value.' };
+        }),
+    });
+}));
 
 registerAccounts(app, { ...(await accountOptions()), getQuotes: watchlistQuotes });
 

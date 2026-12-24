@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAccount } from '../account';
-import { fmtMoney, fmtPctPoints, isNum } from '../utils/format';
 
 const GoogleLogo = () => (
     <svg viewBox="0 0 48 48" width="20" height="20" aria-hidden="true">
@@ -78,55 +77,4 @@ export function SignInDialog() {
 export function AccountMessage() {
     const { message } = useAccount();
     return message ? <div className="account-message" role="alert">{message}</div> : null;
-}
-
-export function Watchlist({ onSelect }) {
-    const { enabled, user, items, add, refresh } = useAccount();
-    const [ticker, setTicker] = useState('');
-    const [error, setError] = useState(null);
-    const [busy, setBusy] = useState(false);
-    const loaded = Boolean(items);
-    useEffect(() => { if (loaded) refresh().catch(() => {}); }, []); // fresh prices when returning to the home page
-
-    const submit = async (e) => {
-        e.preventDefault();
-        const symbol = ticker.trim().toUpperCase();
-        if (!symbol) return;
-        setBusy(true);
-        setError(null);
-        try { await add(symbol); setTicker(t => (t === ticker ? '' : t)); // keep anything typed meanwhile
-        } catch (err) { setError(err.message); }
-        setBusy(false);
-    };
-
-    return (
-        <section className="watchlist section-card" aria-labelledby="watchlist-title">
-            <div className="watchlist-header">
-                <h3 id="watchlist-title">Your watchlist</h3>
-                <form className="watchlist-add" onSubmit={submit}>
-                    <input value={ticker} onChange={e => setTicker(e.target.value)} placeholder="Ticker, e.g. AAPL" aria-label="Ticker to add" maxLength={15} autoCapitalize="characters" autoComplete="off" spellCheck="false" />
-                    <button type="submit" disabled={busy || !ticker.trim()}>{busy ? 'Adding…' : 'Add'}</button>
-                </form>
-            </div>
-            {error && <p className="signin-error" role="alert">{error}</p>}
-            {!items && <div className="spinner" />}
-            {items?.length === 0 && <p className="no-data">Nothing here yet. Tap the star on any stock, or add a ticker above.</p>}
-            {items?.length > 0 && (
-                <ul className="watchlist-items">
-                    {items.map(i => (
-                        <li key={i.symbol}>
-                            <button className="watchlist-row" onClick={() => onSelect(i.symbol)}>
-                                <span className="watchlist-symbol">{i.symbol}</span>
-                                <span className="watchlist-name">{i.name}</span>
-                                <span className="watchlist-price">{isNum(i.price) ? fmtMoney(i.price, i.currency) : '—'}</span>
-                                <span className={`watchlist-change ${isNum(i.changePercent) ? (i.changePercent >= 0 ? 'positive' : 'negative') : ''}`}>{isNum(i.changePercent) ? fmtPctPoints(i.changePercent, 2, { sign: true }) : ''}</span>
-                            </button>
-                            <StarButton symbol={i.symbol} />
-                        </li>
-                    ))}
-                </ul>
-            )}
-            {!user && items?.length > 0 && <p className="watchlist-note">Saved on this device only.{enabled ? ' Sign in to see it on your other devices.' : ''}</p>}
-        </section>
-    );
 }
