@@ -175,7 +175,7 @@ export default function Watchlist({ onSelect }) {
                     </table>
                     <p className="watchlist-note">
                         {waiting > 0 ? `Calculating fair value for ${waiting} more ${waiting === 1 ? 'stock' : 'stocks'}. ` : ''}
-                        Fair value is this app's model estimate, not a price forecast; funds don't have one. “Low confidence” means it rests on a single method or the methods disagree widely, so those stocks sort last by upside.
+                        Fair value is this app's model estimate, not a price forecast; funds don't have one. “Low confidence” means it rests on one kind of evidence, lacks real peers, or the methods disagree widely, so those stocks sort last by upside.
                         {!user && ` Saved on this device only.${enabled ? ' Sign in to see it on your other devices.' : ''}`}
                     </p>
                 </>

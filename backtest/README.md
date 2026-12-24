@@ -1,6 +1,6 @@
 # Does the fair value model predict returns?
 
-**No reliable evidence that it does.** Across 2,435 valuations of 307 large US companies from 2012 to 2025, the model's upside had almost no relationship with what the stocks did next. Ratings such as "Strong Buy" and "Strong Sell" should not be read as forecasts.
+**No reliable evidence that it does.** Across 2,416 valuations of 306 large US companies from 2012 to 2025, the model's upside had almost no relationship with what the stocks did next. Ratings such as "Strong Buy" and "Strong Sell" should not be read as forecasts.
 
 Reproduce with `npm run backtest`. Full numbers are in `results.json`.
 
@@ -10,9 +10,9 @@ Rank correlation runs from -1 to 1; 0 means no relationship. A t-statistic above
 
 | Signal | 12 months | t | 36 months | t |
 |---|---|---|---|---|
-| **Fair value upside (current assumptions)** | 0.028 | 0.7 | 0.025 | 0.8 |
-| Fair value upside (original assumptions) | 0.026 | 0.7 | 0.020 | 0.6 |
-| Ranked within sector | 0.003 | 0.1 | | |
+| **Fair value upside (current assumptions)** | 0.015 | 0.4 | -0.002 | -0.1 |
+| Fair value upside (original assumptions) | 0.013 | 0.3 | -0.006 | -0.3 |
+| Ranked within sector | 0.002 | 0.0 | | |
 | Yardstick: free cash flow yield | 0.041 | 1.2 | 0.072 | 2.5 |
 | Yardstick: earnings yield | 0.009 | 0.2 | -0.003 | -0.1 |
 
@@ -20,17 +20,29 @@ Average 12-month return by verdict, relative to the average stock valued that ye
 
 | Verdict (app rating) | Count | Excess return | t |
 |---|---|---|---|
-| Significantly Undervalued (Strong Buy) | 1,309 | +0.7% | 0.6 |
-| Undervalued (Buy) | 238 | -0.6% | -0.3 |
-| Fairly Valued (Hold) | 341 | -0.4% | -0.2 |
-| Overvalued (Sell) | 221 | -2.4% | -1.2 |
-| Significantly Overvalued (Strong Sell) | 326 | +1.1% | 0.5 |
+| Significantly Undervalued (Strong Buy) | 1,176 | +0.4% | 0.4 |
+| Undervalued (Buy) | 243 | -1.2% | -0.7 |
+| Fairly Valued (Hold) | 393 | +2.2% | 1.3 |
+| Overvalued (Sell) | 238 | -3.8% | -1.9 |
+| Significantly Overvalued (Strong Sell) | 366 | +1.7% | 0.7 |
 
 - "Strong Sell" stocks did slightly better than "Strong Buy" stocks. Neither differs reliably from average.
-- "Model agreement: High" did not help. Those valuations had a correlation of -0.034 (t -0.7).
-- No single method passes the bar at 12 months. DCF was the most promising at 0.040 (t 1.2); dividend discount was the weakest at -0.044 (t -0.6).
+- "Model agreement: High" did not help. Those valuations had a correlation of 0.023 (t 0.4).
+- No single method passes the bar at 12 months. DCF was the most promising at 0.040 (t 1.2); dividend discount was the weakest at -0.042 (t -0.6).
 - One ratio, free cash flow yield, did better than the whole model, most clearly at 36 months. It is one of many comparisons made here, and 36-month windows overlap, which overstates t.
 - The price 12 months later was inside the bear-to-bull range 51% of the time, no more often than on the day of the valuation.
+
+## Change of December 2026: low-margin and pre-profit companies
+
+Profitable companies with weak free cash flow used to be valued mostly on peers' sales multiples, which gave absurd results for thin-margin businesses. They are now valued on earnings; sales multiples are kept for pre-profit companies, scaled by gross margin, and no figure is given where sales say too little. These rules were chosen on valuation principles before looking at the backtest, and were not adjusted afterwards to improve its scores.
+
+| Same data, old and new model | Old | New |
+|---|---|---|
+| Reclassified companies valued above 3x the price | 52% | 5% |
+| All companies valued above 3x the price | 18% | 11% |
+| Correlation with 12-month returns, same stocks | 0.030 | 0.013 |
+
+The values are more plausible, not more predictive. The small fall in correlation is within noise (paired t -1.2 at 12 months, -0.9 at 36).
 
 ## Method
 

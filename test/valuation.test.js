@@ -71,6 +71,37 @@ test('company classification', () => {
     assert.equal(classifyCompany(company({ dividendPerShare: 3, payoutRatio: 0.6 })), 'dividend');
 });
 
+test('profitable companies with weak cash flow are valued on earnings, not sales', () => {
+    const inp = company({ fcfHistory: [-1e9, -2e9, 0.1e9, 0.1e9] });
+    const r = valueCompany(inp);
+    assert.equal(r.profile, 'earnings');
+    assert.deepEqual(Object.values(r.methods).filter(m => m.included).map(m => m.key).sort(), ['evEbitda', 'pe']);
+    assert.equal(r.confidence.level, 'Low'); // both methods share the same earnings
+    assert.equal(classifyCompany({ ...inp, ebitda: -1e9 }), 'unprofitable');
+    assert.equal(classifyCompany({ ...inp, sector: 'Financial Services', industry: 'Credit Services' }), 'bank');
+});
+
+test('the sales multiple scales with gross margin relative to peers', () => {
+    const loss = { epsTTM: -1, epsForward: -1, ebitda: -1e9, fcfHistory: [-1e9, -1e9, -1e9, -1e9] };
+    const peers = { ...company().peerMultiples, grossMargin: { median: 0.6, n: 3 } };
+    const multiple = (grossMargin) => defaultAssumptions(company({ ...loss, grossMargin, peerMultiples: peers })).multiples.evRevenue;
+    near(multiple(0.6), 4); near(multiple(0.03), 0.2); near(multiple(0.99), 6); near(multiple(null), 4);
+});
+
+test('pre-profit companies that sales cannot describe get a reason instead of a number', () => {
+    const loss = { epsTTM: -1, epsForward: -1, ebitda: -1e9, fcfHistory: [-1e9, -1e9, -1e9, -1e9] };
+    const none = (over, why) => {
+        const r = valueCompany(company({ ...loss, ...over }));
+        assert.equal(r.blended.base, null); assert.equal(r.verdict, null); assert.match(r.reason, why);
+    };
+    assert.ok(valueCompany(company(loss)).blended.base > 0);
+    none({ revenue: 0, revenueHistory: [], fcfHistory: [] }, /no sales yet/);
+    none({ grossMargin: -0.2 }, /below cost/);
+    none({ fcfHistory: [-30e9, -30e9, -30e9, -30e9] }, /more than it earns/);
+    none({ fcfHistory: [], ebitda: -30e9 }, /more than it earns/);
+    none({ marketCap: 4e9, price: 4, totalDebt: 15e9 }, /refinancing/);
+});
+
 test('blend: weights sum to 1, bear ≤ base ≤ bull, and it equals the weighted methods', () => {
     const r = valueCompany(company());
     const inc = Object.values(r.methods).filter(m => m.included);

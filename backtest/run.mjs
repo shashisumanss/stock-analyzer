@@ -127,7 +127,7 @@ const results = {
     ic12Original: ic(r => r.original), ic36Original: ic(r => r.original, 'r36'),
     yardsticks: { earningsYield12: ic(r => r.earningsYield), earningsYield36: ic(r => r.earningsYield, 'r36'), fcfYield12: ic(r => r.fcfYield), fcfYield36: ic(r => r.fcfYield, 'r36') },
     byMethod12: Object.fromEntries(['dcf', 'pe', 'evEbitda', 'evRevenue', 'pb', 'ri', 'ddm', 'pffo'].map(k => [k, ic(r => r.methods?.[k])])),
-    byProfile12: Object.fromEntries(['general', 'dividend', 'unprofitable', 'bank', 'reit'].map(k => [k, ic(r => r.current, 'r12', r => r.profile === k)])),
+    byProfile12: Object.fromEntries(['general', 'earnings', 'dividend', 'unprofitable', 'bank', 'reit'].map(k => [k, ic(r => r.current, 'r12', r => r.profile === k)])),
     byAgreement12: Object.fromEntries(['High', 'Medium', 'Low'].map(k => [k, ic(r => r.current, 'r12', r => r.agreement === k)])),
     buckets12: bucket('r12'), buckets36: bucket('r36'),
     quintileSpread12: quintileSpread(r => r.current, 'r12'), quintileSpread36: quintileSpread(r => r.current, 'r36'),

@@ -264,7 +264,7 @@ async function getPeerStats(symbol) {
     const key = `peer_stats_${symbol}`;
     if (cache.has(key)) return cache.get(key);
     return once(key, async () => {
-        const stats = await yahooFinance.quoteSummary(symbol, { modules: ['defaultKeyStatistics'] });
+        const stats = await yahooFinance.quoteSummary(symbol, { modules: ['defaultKeyStatistics', 'financialData'] });
         cache.set(key, stats, 6 * 3600);
         return stats;
     });
@@ -285,7 +285,7 @@ async function getPeerMultiples(ticker, sector, industry) {
         // Yahoo divides USD prices by foreign-currency statements for ADRs, so their EV and book
         // multiples are wrong by the FX rate. Forward P/E is per ADR in USD and stays usable.
         const same = !q.financialCurrency || q.financialCurrency === q.currency;
-        return { symbol: q.symbol, forwardPE: q.forwardPE, priceToBook: same ? q.priceToBook : null, evEbitda: same ? ks.enterpriseToEbitda : null, evRevenue: same ? ks.enterpriseToRevenue : null };
+        return { symbol: q.symbol, forwardPE: q.forwardPE, priceToBook: same ? q.priceToBook : null, evEbitda: same ? ks.enterpriseToEbitda : null, evRevenue: same ? ks.enterpriseToRevenue : null, grossMargin: stats[i]?.financialData?.grossMargins };
     }).filter(r => r.symbol);
 
     const CAPS = { forwardPE: 80, priceToBook: 30, evEbitda: 50, evRevenue: 30 };
@@ -298,6 +298,8 @@ async function getPeerMultiples(ticker, sector, industry) {
             usable++;
         }
     }
+    const margins = rows.map(r => r.grossMargin).filter(v => typeof v === 'number' && v > 0 && v <= 1);
+    if (margins.length >= 3) result.grossMargin = { median: median(margins), n: margins.length };
     if (!usable) result.source = 'benchmark';
     else cache.set(cacheKey, result, 6 * 3600);
     return result;
@@ -509,6 +511,7 @@ async function buildValuationInputs(ticker) {
         revenue: cv(firstNum(fd.totalRevenue, income[0]?.totalRevenue)),
         revenueHistory: paired.map(i => cv(i.totalRevenue)),
         fcfHistory: paired.map(i => cv(cfByDate.get(i.endDate).freeCashFlow)),
+        grossMargin: firstNum(fd.grossMargins, income[0]?.grossProfit != null && income[0]?.totalRevenue > 0 ? income[0].grossProfit / income[0].totalRevenue : null),
         ebitda: cv(firstNum(fd.ebitda, income[0]?.ebitda)),
         netIncome: cv(income[0]?.netIncome),
         interestExpense: cv(income[0]?.interestExpense),

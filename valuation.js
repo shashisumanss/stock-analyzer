@@ -13,7 +13,7 @@
  *   reverseDcf Stage-1 growth the current price implies (shown, never blended)
  *   pe         Forward P/E vs. peer median (25th–75th percentile range)
  *   evEbitda   EV/EBITDA vs. peers, bridged to equity with net debt
- *   evRevenue  EV/Sales vs. peers (used for unprofitable companies)
+ *   evRevenue  EV/Sales vs. peers, scaled by relative gross margin (pre-profit companies only)
  *   pb         P/B vs. peers (banks and insurers)
  *   ri         Residual income (banks and insurers): book value + PV of excess returns
  *   ddm        Two-stage dividend discount model (steady dividend payers)
@@ -55,7 +55,9 @@ export const SECTOR_BENCHMARKS = {
 };
 
 const BASE_WEIGHTS = {
-    general: { dcf: 0.5, pe: 0.2, evEbitda: 0.2, evRevenue: 0.1 },
+    // Sales multiples stand in for earnings that do not exist yet, so profitable companies do not use them
+    general: { dcf: 0.5, pe: 0.25, evEbitda: 0.25 },
+    earnings: { pe: 0.5, evEbitda: 0.5 },
     dividend: { dcf: 0.4, pe: 0.2, evEbitda: 0.2, ddm: 0.2 },
     unprofitable: { dcf: 0.4, evRevenue: 0.6 },
     bank: { ri: 0.4, pb: 0.3, pe: 0.2, ddm: 0.1 },
@@ -64,9 +66,10 @@ const BASE_WEIGHTS = {
 
 export const PROFILE_LABELS = {
     general: 'Operating company',
+    earnings: 'Profitable, low free cash flow',
     dividend: 'Dividend payer',
-    unprofitable: 'Pre-profit / low-margin',
-    bank: 'Bank / insurer',
+    unprofitable: 'Pre-profit',
+    bank: 'Bank, insurer or lender',
     reit: 'REIT',
 };
 
@@ -77,10 +80,34 @@ export function classifyCompany(inp) {
     if (inp.sector === 'Financial Services' && /Bank|Insurance|Capital Markets|Mortgage/i.test(industry)) return 'bank';
     const fcfMargin = baseFcfMargin(inp);
     const unprofitable = !(fin(inp.epsForward) && inp.epsForward > 0) && !(fin(inp.epsTTM) && inp.epsTTM > 0);
-    if (unprofitable || !(fcfMargin > 0.02)) return 'unprofitable';
+    if (!(fcfMargin > 0.02)) {
+        // Loan growth runs through a lender's cash flow, so weak cash flow says nothing about its health
+        if (inp.sector === 'Financial Services' && fin(inp.bvps) && inp.bvps > 0 && !unprofitable) return 'bank';
+        // Earning money but investing it all: value the earnings, not a depressed cash flow or bare sales
+        if (!unprofitable && inp.ebitda > 0) return 'earnings';
+        return 'unprofitable';
+    }
+    if (unprofitable) return 'unprofitable';
     const yieldPct = fin(inp.dividendPerShare) && inp.price > 0 ? inp.dividendPerShare / inp.price : 0;
     if (yieldPct >= 0.02 && fin(inp.payoutRatio) && inp.payoutRatio > 0.2 && inp.payoutRatio <= 1) return 'dividend';
     return 'general';
+}
+
+// Why sales say too little about a pre-profit company to put a number on it, or null when they do
+function salesNotMeaningful(inp, fcfMargin) {
+    if (!(inp.revenue > 0)) return 'It has no sales yet, so its value rests on future plans that these methods cannot measure.';
+    if ((fcfMargin != null && fcfMargin < -1) || (inp.revenue > 0 && inp.ebitda < -inp.revenue)) return 'It spends more than it earns in sales, so its value rests on future plans that these methods cannot measure.';
+    if (inp.grossMargin < 0) return 'It sells below cost, so a sales multiple would be misleading.';
+    const netDebt = (inp.totalDebt || 0) - (inp.totalCash || 0);
+    if (inp.marketCap > 0 && netDebt > inp.marketCap) return 'It has no profits and net debt above its market value, so what the shares are worth depends on refinancing.';
+    return null;
+}
+
+// A dollar of sales is worth more when more of it is gross profit, so scale the peer multiple accordingly
+function marginScale(inp) {
+    const peer = inp.peerMultiples?.grossMargin?.median;
+    if (!(peer > 0) || !fin(inp.grossMargin) || inp.grossMargin === 0) return 1; // Yahoo reports 0 when it has no figure
+    return clamp(inp.grossMargin / peer, 0, 1.5);
 }
 
 // FCF margin averaged over up to four years (smooths one-off cash items), then adjusted to
@@ -160,12 +187,15 @@ export function defaultAssumptions(inp) {
     const multiples = {
         forwardPE: round(pick('forwardPE'), 2),
         evEbitda: round(pick('evEbitda'), 2),
-        evRevenue: round(pick('evRevenue'), 2),
+        evRevenue: round(pick('evRevenue') * marginScale(inp), 3),
         priceToBook: round(pick('priceToBook'), 2),
         pFfo: round(bench.pFfo ?? SECTOR_BENCHMARKS.default.pFfo, 2),
     };
     if (inp.currency && inp.currency !== 'USD') {
         warnings.push(`Discount rate uses the US Treasury yield and multiples come from US peers. For a ${inp.currency} listing, set a local risk-free rate and local multiples before relying on this value.`);
+    }
+    if (profile === 'unprofitable' && marginScale(inp) !== 1) {
+        warnings.push(`Peer EV/Sales multiple of ${pick('evRevenue').toFixed(1)}× scaled to ${multiples.evRevenue.toFixed(1)}× for gross margin (${(inp.grossMargin * 100).toFixed(0)}% against ${(inp.peerMultiples.grossMargin.median * 100).toFixed(0)}% for peers).`);
     }
     if (profile === 'reit') warnings.push('FFO approximated as net income + D&A (gains on property sales not removed).');
     if (inp.reportingCurrency && inp.currency && inp.reportingCurrency !== inp.currency && fin(inp.fxRate)) {
@@ -409,6 +439,8 @@ export function valueCompany(inp, assumptions) {
         if (!compsFor.includes(key)) continue;
         const mk = COMPS_KEYS[key];
         const baseMultiple = a.multiples?.[mk];
+        const noSales = key === 'evRevenue' && a.profile === 'unprofitable' ? salesNotMeaningful(inp, a.fcfMargin) : null;
+        if (noSales) { addMethod(key, null, {}, noSales); continue; }
         if (!fin(baseMultiple) || baseMultiple <= 0) { addMethod(key, null, {}, 'No multiple available.'); continue; }
         const range = multipleRange(inp, mk, baseMultiple);
         const peer = inp.peerMultiples?.[mk];
@@ -500,13 +532,19 @@ export function valueCompany(inp, assumptions) {
         const sd = Math.sqrt(baseVals.reduce((s, v) => s + (v - mean) ** 2, 0) / baseVals.length);
         const dispersion = mean > 0 ? sd / mean : null;
         let level = 'Low';
-        if (baseVals.length >= 3 && dispersion < 0.2) level = 'High';
+        // Agreement only means something between independent lenses built on real peers: P/E and
+        // EV/EBITDA alone share the same earnings, and sector benchmarks are only a rough stand-in
+        const comparable = a.profile !== 'earnings' && inp.peerMultiples?.source === 'peers';
+        if (!comparable) level = 'Low';
+        else if (baseVals.length >= 3 && dispersion < 0.2) level = 'High';
         else if (baseVals.length >= 2 && dispersion < 0.4) level = 'Medium';
         confidence = { level, methodCount: baseVals.length, dispersion };
     }
 
     return {
         applicable: true,
+        // Set only when no method could be used
+        reason: active.length ? null : (a.profile === 'unprofitable' && methods.evRevenue?.reason) || 'Not enough data for a fair value.',
         symbol: inp.symbol,
         currency: inp.currency || 'USD',
         price: inp.price,

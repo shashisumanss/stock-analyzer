@@ -4,6 +4,8 @@ export const TAGS = {
     revenue: ['Revenues', 'SalesRevenueNet', 'RevenueFromContractWithCustomerExcludingAssessedTax'],
     netIncome: ['NetIncomeLossAvailableToCommonStockholdersBasic', 'NetIncomeLoss', 'ProfitLoss'],
     pretax: ['IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest', 'IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments', 'IncomeLossFromContinuingOperationsBeforeIncomeTaxesDomestic'],
+    grossProfit: ['GrossProfit'],
+    costOfRevenue: ['CostOfRevenue', 'CostOfGoodsAndServicesSold', 'CostOfGoodsSold'],
     operatingIncome: ['OperatingIncomeLoss'],
     tax: ['IncomeTaxExpenseBenefit'],
     interest: ['InterestExpense', 'InterestExpenseNonoperating', 'InterestAndDebtExpense', 'InterestPaidNet'],
@@ -84,6 +86,7 @@ export function inputsAt(co, month, market, riskFreeRate) {
     const years = ends.filter(e => days(e, fy) < 3.2 * 365).slice(0, 4);
 
     const at = (key, opt) => merged(f, key, asOf, opt).get(fy)?.val ?? null;
+    const gross = at('grossProfit'), cost = at('costOfRevenue');
     const bal = key => at(key, { annual: false });
     const sharesFact = merged(f, 'shares', asOf).get(fy);
     if (!(sharesFact?.val > 0)) return { skip: 'no diluted share count' };
@@ -116,6 +119,7 @@ export function inputsAt(co, month, market, riskFreeRate) {
         revenue: rev,
         revenueHistory: years.map(e => revenue.get(e).val),
         fcfHistory: years.map(e => (ocf.has(e) && capex.has(e) ? ocf.get(e).val - Math.abs(capex.get(e).val) : null)),
+        grossMargin: gross != null ? gross / rev : cost != null ? 1 - cost / rev : null,
         ebitda: ebit != null && dAndA != null ? ebit + dAndA : null,
         netIncome: ni, interestExpense: interest,
         taxRate: tax != null && pretax > 0 ? tax / pretax : null,
@@ -146,6 +150,8 @@ export function peerMultiplesAt(inp, all) {
         const v = m.map(x => x[key]).filter(x => isNum(x) && x > 0 && x < cap);
         if (v.length >= 3) out[key] = { median: quantile(v, 0.5), p25: quantile(v, 0.25), p75: quantile(v, 0.75), n: v.length };
     }
+    const gm = peers.map(p => p.grossMargin).filter(x => isNum(x) && x > 0 && x <= 1);
+    if (gm.length >= 3) out.grossMargin = { median: quantile(gm, 0.5), n: gm.length };
     return out;
 }
 

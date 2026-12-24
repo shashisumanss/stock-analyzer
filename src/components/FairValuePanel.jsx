@@ -149,7 +149,7 @@ export default function FairValuePanel({ fairValue }) {
     const ffRows = [
         ...included.map(m => ({ key: m.key, label: `${m.label} (${fmtPct(m.weight, 0)})`, low: m.bear, high: m.bull, mid: m.base, kind: 'method' })),
         ...reference.map(m => ({ key: m.key, label: `${m.label} (ref.)`, low: m.bear, high: m.bull, mid: m.base, kind: 'ref', muted: true })),
-        { key: 'blend', label: 'Blended fair value', low: b.bear, high: b.bull, mid: b.base, kind: 'blend' },
+        ...(isNum(b.base) ? [{ key: 'blend', label: 'Blended fair value', low: b.bear, high: b.bull, mid: b.base, kind: 'blend' }] : []),
         ...(isNum(at.low) && isNum(at.high) ? [{ key: 'analyst', label: `Analyst targets${isNum(at.count) ? ` (${at.count})` : ''}`, low: at.low, high: at.high, mid: at.median ?? at.mean, kind: 'ref', muted: true }] : []),
         ...(isNum(inputs.fiftyTwoWeekLow) && isNum(inputs.fiftyTwoWeekHigh) ? [{ key: '52w', label: '52-week range', low: inputs.fiftyTwoWeekLow, high: inputs.fiftyTwoWeekHigh, mid: null, kind: 'ref', muted: true }] : []),
     ];
@@ -164,10 +164,14 @@ export default function FairValuePanel({ fairValue }) {
                 <div className="fv-summary-main">
                     <div>
                         <span className="fv-eyebrow">Blended fair value · base case</span>
-                        <div className="fv-headline">{fmtMoney(b.base, cur)}</div>
+                        <div className="fv-headline">{isNum(b.base) ? fmtMoney(b.base, cur) : 'No estimate'}</div>
                         <div className="fv-sub">
-                            vs. price {fmtMoney(price, cur)} ·{' '}
-                            <strong className={result.upside >= 0 ? 'positive' : 'negative'}>{fmtPct(result.upside, 1, { sign: true })} {result.upside >= 0 ? 'upside' : 'downside'}</strong>
+                            {isNum(b.base) ? (
+                                <>
+                                    vs. price {fmtMoney(price, cur)} ·{' '}
+                                    <strong className={result.upside >= 0 ? 'positive' : 'negative'}>{fmtPct(result.upside, 1, { sign: true })} {result.upside >= 0 ? 'upside' : 'downside'}</strong>
+                                </>
+                            ) : result.reason}
                         </div>
                     </div>
                     {result.verdict && <span className={`fv-verdict ${TONE_CLASS[result.verdict.tone]}`}>{result.verdict.label}</span>}
