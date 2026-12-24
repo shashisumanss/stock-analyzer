@@ -9,7 +9,8 @@
     "dev:backend": "node server.js",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/*.test.js",
+    "backtest": "node backtest/fetch.mjs && node backtest/run.mjs"
   },
   "dependencies": {
     "@google/generative-ai": "^0.21.0",
