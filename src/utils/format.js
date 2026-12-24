@@ -26,13 +26,13 @@ export function fmtMoney(v, currency = 'USD', dp) {
 }
 
 /** Large money in compact form: $4.98T, $136.1B, $250M, $12,340. */
-export function fmtCompactMoney(v, currency = 'USD') {
+export function fmtCompactMoney(v, currency = 'USD', digits = 2) {
     if (!isNum(v)) return NA;
     const a = Math.abs(v);
     const sign = v < 0 ? '-' : '';
     const sym = currencySymbol(currency);
-    if (a >= 1e12) return `${sign}${sym}${(a / 1e12).toFixed(2)}T`;
-    if (a >= 1e9) return `${sign}${sym}${(a / 1e9).toFixed(2)}B`;
+    if (a >= 1e12) return `${sign}${sym}${(a / 1e12).toFixed(digits)}T`;
+    if (a >= 1e9) return `${sign}${sym}${(a / 1e9).toFixed(digits)}B`;
     if (a >= 1e6) return `${sign}${sym}${(a / 1e6).toFixed(1)}M`;
     return `${sign}${sym}${Math.round(a).toLocaleString('en-US')}`;
 }

@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { fmtMoney, fmtCompactMoney, isNum } from '../utils/format';
 
 function formatValue(val, type, currency) {
-    return type === 'revenue' ? fmtCompactMoney(val, currency) : fmtMoney(val, currency);
+    return type === 'revenue' ? fmtCompactMoney(val, currency, 1) : fmtMoney(val, currency);
 }
 
 function BarChart({ data, type, label, currency }) {
@@ -30,7 +30,7 @@ function BarChart({ data, type, label, currency }) {
                                 />
                             </div>
                             <div className={`bar-label ${isEstimate ? 'estimate-label' : ''}`}>
-                                {item.year}
+                                {isEstimate ? item.year.replace(/E$/, '') : item.year}
                                 {isEstimate && <span className="est-badge">Est</span>}
                             </div>
                         </div>
@@ -66,8 +66,9 @@ export default function ForecastCharts({ ticker }) {
             <h3>Fiscal-Year Actuals & Consensus</h3>
             <div className="forecast-grid">
                 <BarChart data={revenueData} type="revenue" label={`Revenue${data.revenueCurrency && data.revenueCurrency !== data.epsCurrency ? ` (${data.revenueCurrency})` : ''}`} currency={data.revenueCurrency} />
-                <BarChart data={epsData} type="eps" label="EPS (actuals: net income ÷ avg. shares)" currency={data.epsCurrency} />
+                <BarChart data={epsData} type="eps" label="EPS" currency={data.epsCurrency} />
             </div>
+            {epsData.some(d => d.type === 'actual') && <p className="fv-disclaimer">Past EPS is approximated as net income ÷ average shares.</p>}
         </div>
     );
 }

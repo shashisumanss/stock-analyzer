@@ -84,7 +84,7 @@ export default function AnalystRatings({ ticker, currency = 'USD', price }) {
                                 strokeDashoffset={`${Math.PI * 50 * (1 - (buyPct / 100))}`}
                             />
                             <text x="60" y="52" textAnchor="middle" fill="white" fontSize="18" fontWeight="700">{buyPct}%</text>
-                            <text x="60" y="66" textAnchor="middle" fill="rgba(255,255,255,0.5)" fontSize="8">BUY</text>
+                            <text x="60" y="66" textAnchor="middle" fill="rgba(255,255,255,0.5)" fontSize="9">rate it Buy</text>
                         </svg>
                     </div>
                     <div className="consensus-label">
@@ -144,9 +144,9 @@ export default function AnalystRatings({ ticker, currency = 'USD', price }) {
                                 left: '0%',
                                 width: '100%',
                             }} />
-                            {isNum(targetMean) && targetHigh > targetLow && (
+                            {isNum(targetMedian ?? targetMean) && targetHigh > targetLow && (
                                 <div className="target-marker mean" style={{
-                                    left: `${Math.min(100, Math.max(0, ((targetMean - targetLow) / (targetHigh - targetLow)) * 100))}%`,
+                                    left: `${Math.min(100, Math.max(0, (((targetMedian ?? targetMean) - targetLow) / (targetHigh - targetLow)) * 100))}%`,
                                 }} />
                             )}
                         </div>

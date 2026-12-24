@@ -127,7 +127,7 @@ export default function StockDashboard({ ticker, onBack }) {
                     <span className="stock-price">{fmtMoney(quote?.price, quote?.currency)}</span>
                     {isNum(quote?.change) && (
                         <span className={`stock-change ${isPositive ? 'positive' : 'negative'}`}>
-                            {isPositive ? '▲' : '▼'} {fmtMoney(Math.abs(quote.change), quote?.currency)} ({fmtPctPoints(Math.abs(quote.changePercent ?? 0))})
+                            {isPositive ? '▲' : '▼'} {fmtMoney(Math.abs(quote.change), quote?.currency, quote.price < 1 ? 4 : 2)} ({fmtPctPoints(Math.abs(quote.changePercent ?? 0))})
                         </span>
                     )}
                     <span className="stock-currency">{quote?.currency}</span>
@@ -434,6 +434,8 @@ function AITab({ analysis }) {
                 <div className="ai-setup">
                     <span className="ai-icon">🤖</span>
                     <h3>AI Analysis Not Available</h3>
+                    <p>Analysis is not available for this ticker.</p>
+                    {/* Gemini setup steps, hidden while Gemini is disabled in server.js
                     <p>To enable AI-powered investment analysis, configure your Gemini API key:</p>
                     <ol>
                         <li>Get a free API key from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a></li>
@@ -441,6 +443,7 @@ function AITab({ analysis }) {
                         <li>Add: <code>GEMINI_API_KEY=your_key_here</code></li>
                         <li>Restart the server</li>
                     </ol>
+                    */}
                 </div>
             </div>
         );
@@ -470,14 +473,14 @@ function AITab({ analysis }) {
             <div className="ai-grid">
                 {a.bullCase?.length > 0 && (
                     <div className="section-card ai-bull">
-                        <h3>🟢 Bull Case</h3>
+                        <h3><i className="title-dot" style={{ background: 'var(--green)' }} />Bull Case</h3>
                         <ul>{a.bullCase.map((p, i) => <li key={i}>{p}</li>)}</ul>
                     </div>
                 )}
-                {a.bearCase?.length > 0 && (
+                {(a.bearCase?.length > 0 || a.bullCase?.length > 0) && (
                     <div className="section-card ai-bear">
-                        <h3>🔴 Bear Case</h3>
-                        <ul>{a.bearCase.map((p, i) => <li key={i}>{p}</li>)}</ul>
+                        <h3><i className="title-dot" style={{ background: 'var(--red)' }} />Bear Case</h3>
+                        {a.bearCase?.length > 0 ? <ul>{a.bearCase.map((p, i) => <li key={i}>{p}</li>)}</ul> : <p className="no-data">None of the rule-based checks flagged a major concern.</p>}
                     </div>
                 )}
             </div>
@@ -485,13 +488,13 @@ function AITab({ analysis }) {
             <div className="ai-grid">
                 {a.catalysts?.length > 0 && (
                     <div className="section-card">
-                        <h3>⚡ Catalysts</h3>
+                        <h3><i className="title-dot" style={{ background: 'var(--text-accent)' }} />Catalysts</h3>
                         <ul>{a.catalysts.map((p, i) => <li key={i}>{p}</li>)}</ul>
                     </div>
                 )}
                 {a.risks?.length > 0 && (
                     <div className="section-card">
-                        <h3>⚠️ Risks</h3>
+                        <h3><i className="title-dot" style={{ background: 'var(--yellow)' }} />Risks</h3>
                         <ul>{a.risks.map((p, i) => <li key={i}>{p}</li>)}</ul>
                     </div>
                 )}

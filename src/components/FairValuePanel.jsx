@@ -13,56 +13,61 @@ const TONE_CLASS = {
 const METHOD_ORDER = ['dcf', 'ri', 'pe', 'evEbitda', 'evRevenue', 'pb', 'pffo', 'ddm'];
 
 /* ─── Football field ─────────────────────────────────────────── */
+// Round axis steps ($50, $200…) instead of arbitrary fractions of the range
+function niceTicks(min, max, target = 5) {
+    const raw = (max - min) / target;
+    const mag = 10 ** Math.floor(Math.log10(raw));
+    const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(st => st >= raw);
+    const out = [];
+    for (let t = Math.ceil(min / step) * step; t <= max + step * 1e-6; t += step) out.push(t);
+    return { ticks: out, step };
+}
+
+// Plain HTML rather than a scaled SVG, so text keeps its size at every screen width
 function FootballField({ rows, price, currency }) {
     const values = rows.flatMap(r => [r.low, r.high, r.mid]).concat(price).filter(isNum);
     if (values.length < 2) return null;
     let min = Math.min(...values);
     let max = Math.max(...values);
-    const pad = (max - min) * 0.08 || max * 0.1;
+    const pad = (max - min) * 0.06 || max * 0.1;
     min = Math.max(0, min - pad);
     max += pad;
-
-    const W = 760, labelW = 190, rightPad = 24, rowH = 34, top = 10, axisH = 28;
-    const H = top + rows.length * rowH + axisH;
-    const x = (v) => labelW + ((v - min) / (max - min)) * (W - labelW - rightPad);
-    const ticks = Array.from({ length: 5 }, (_, i) => min + ((max - min) * i) / 4);
+    const pos = (v) => `${((v - min) / (max - min)) * 100}%`;
+    const { ticks, step } = niceTicks(min, max);
+    const labelPos = isNum(price) ? `clamp(44px, ${pos(price)}, calc(100% - 44px))` : 0;
 
     return (
-        <div className="fv-football-wrap">
-            <svg viewBox={`0 0 ${W} ${H}`} className="fv-football" role="img" aria-label="Football field chart of valuation ranges by method">
-                {ticks.map((t, i) => (
-                    <g key={i}>
-                        <line x1={x(t)} x2={x(t)} y1={top} y2={H - axisH} className="fv-grid" />
-                        <text x={x(t)} y={H - 8} textAnchor="middle" className="fv-axis-label">{fmtMoney(t, currency, 0)}</text>
-                    </g>
-                ))}
-                {rows.map((r, i) => {
-                    const y = top + i * rowH;
-                    const has = isNum(r.low) && isNum(r.high);
-                    return (
-                        <g key={r.key}>
-                            <text x={labelW - 10} y={y + rowH / 2 + 4} textAnchor="end" className={`fv-row-label ${r.muted ? 'muted' : ''}`}>{r.label}</text>
-                            {has ? (
-                                <>
-                                    <rect x={x(r.low)} y={y + 8} width={Math.max(2, x(r.high) - x(r.low))} height={rowH - 16} rx="3" className={`fv-bar fv-bar-${r.kind}`} />
-                                    {isNum(r.mid) && <line x1={x(r.mid)} x2={x(r.mid)} y1={y + 5} y2={y + rowH - 5} className="fv-bar-mid" />}
-                                    <title>{`${r.label}: ${fmtMoney(r.low, currency)} – ${fmtMoney(r.high, currency)}${isNum(r.mid) ? ` (base ${fmtMoney(r.mid, currency)})` : ''}`}</title>
-                                </>
-                            ) : (
-                                <text x={labelW + 6} y={y + rowH / 2 + 4} className="fv-row-na">Not applicable</text>
-                            )}
-                        </g>
-                    );
-                })}
+        <div>
+            <div className="ff" role="img" aria-label="Valuation range by method compared with the current price">
+                <div className="ff-overlay">
+                    {ticks.map(t => <span key={t} className="ff-grid" style={{ left: pos(t) }} />)}
+                    {ticks.map(t => <span key={`l${t}`} className="ff-tick" style={{ left: pos(t) }}>{fmtMoney(t, currency, step < 1 ? 2 : 0)}</span>)}
+                </div>
+                <div className="ff-rows">
+                    {rows.map(r => {
+                        const has = isNum(r.low) && isNum(r.high);
+                        const [, name, note] = r.label.match(/^(.*?)(?: \((\d+%?)\))?$/);
+                        return (
+                            <div key={r.key} className={`ff-row ${r.kind}`} title={has ? `${name}: ${fmtMoney(r.low, currency)} – ${fmtMoney(r.high, currency)}` : undefined}>
+                                <span className="ff-label">{name}{note && <small>{note}</small>}</span>
+                                <span className="ff-track">
+                                    {has && <span className={`ff-bar fv-bar-${r.kind}`} style={{ left: pos(r.low), width: `${((r.high - r.low) / (max - min)) * 100}%` }} />}
+                                    {has && isNum(r.mid) && <span className="ff-mid" style={{ left: pos(r.mid) }} />}
+                                </span>
+                                <span className="ff-value">{isNum(r.mid) ? fmtMoney(r.mid, currency) : has ? '' : NA}</span>
+                            </div>
+                        );
+                    })}
+                </div>
                 {isNum(price) && (
-                    <g>
-                        <line x1={x(price)} x2={x(price)} y1={top - 4} y2={H - axisH + 2} className="fv-price-line" />
-                        <text x={x(price)} y={top + 2} textAnchor="middle" className="fv-price-label" dy="-2">{`Price ${fmtMoney(price, currency)}`}</text>
-                    </g>
+                    <div className="ff-overlay">
+                        <span className="ff-price" style={{ left: pos(price) }} />
+                        <span className="ff-price-label" style={{ left: labelPos }}>Price {fmtMoney(price, currency)}</span>
+                    </div>
                 )}
-            </svg>
+            </div>
             <div className="fv-legend">
-                <span><i className="fv-swatch fv-bar-method" /> Valuation method (bear–bull, line = base)</span>
+                <span><i className="fv-swatch fv-bar-method" /> Valuation method range, bear to bull (white line = base)</span>
                 <span><i className="fv-swatch fv-bar-blend" /> Blended fair value</span>
                 <span><i className="fv-swatch fv-bar-ref" /> Reference only</span>
                 <span><i className="fv-swatch fv-swatch-price" /> Current price</span>

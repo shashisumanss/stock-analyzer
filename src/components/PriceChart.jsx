@@ -19,6 +19,8 @@ const RANGES = [
     { label: '5Y', period: '5y', interval: '1wk' },
 ];
 
+const CHART_FONT = "12px Inter, -apple-system, 'Segoe UI', sans-serif";
+
 function drawChart(canvas, data, hoveredIdx, setHoveredIdx, setPriceInfo, currency) {
     if (!canvas || !data || data.length === 0) return;
 
@@ -65,8 +67,8 @@ function drawChart(canvas, data, hoveredIdx, setHoveredIdx, setPriceInfo, curren
 
         // Price labels
         const price = maxPrice - (i / gridSteps) * (maxPrice - minPrice);
-        ctx.fillStyle = 'rgba(255,255,255,0.35)';
-        ctx.font = '11px JetBrains Mono, monospace';
+        ctx.fillStyle = '#8a99ae';
+        ctx.font = CHART_FONT;
         ctx.textAlign = 'left';
         ctx.fillText(fmtMoney(price, currency), W - PAD_RIGHT + 6, y + 4);
     }
@@ -124,15 +126,16 @@ function drawChart(canvas, data, hoveredIdx, setHoveredIdx, setPriceInfo, curren
     ctx.stroke();
 
     // Date labels
-    ctx.fillStyle = 'rgba(255,255,255,0.3)';
-    ctx.font = '10px Inter, sans-serif';
-    ctx.textAlign = 'center';
-    const labelCount = Math.min(6, data.length);
+    ctx.fillStyle = '#8a99ae';
+    ctx.font = CHART_FONT;
+    const labelCount = Math.min(W < 480 ? 4 : 6, data.length);
     for (let i = 0; i < labelCount; i++) {
         const idx = Math.floor((i / Math.max(1, labelCount - 1)) * (data.length - 1));
         const x = xScale(idx);
         const spansYears = new Date(data[data.length - 1].time) - new Date(data[0].time) > 2 * 365 * 864e5;
         const label = spansYears ? new Date(data[idx].time).toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', year: 'numeric' }) : formatDate(data[idx].time);
+        // Keep the first and last labels inside the canvas
+        ctx.textAlign = i === 0 ? 'left' : i === labelCount - 1 ? 'right' : 'center';
         ctx.fillText(label, x, H - 8);
     }
 
@@ -143,7 +146,7 @@ function drawChart(canvas, data, hoveredIdx, setHoveredIdx, setPriceInfo, curren
         const y = yScale(d.close);
 
         // Vertical line
-        ctx.strokeStyle = 'rgba(139,92,246,0.4)';
+        ctx.strokeStyle = 'rgba(0,212,255,0.4)';
         ctx.lineWidth = 1;
         ctx.setLineDash([4, 4]);
         ctx.beginPath();

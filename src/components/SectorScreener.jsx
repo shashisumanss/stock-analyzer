@@ -5,23 +5,6 @@ import { fmtMoney, fmtCompactMoney, fmtPct, fmtPctPoints, fmtMultiple } from '..
 // Safe number check — returns true only for actual finite numbers
 const n = (v) => typeof v === 'number' && Number.isFinite(v);
 
-const SECTOR_ICONS = {
-    'Indexes': '📈',
-    'AI': '🧠',
-    'Penny Stocks': '🪙',
-    'Technology': '💻',
-    'Financial Services': '🏦',
-    'Healthcare': '🏥',
-    'Consumer Cyclical': '🛍️',
-    'Communication Services': '📡',
-    'Consumer Defensive': '🛒',
-    'Energy': '⚡',
-    'Industrials': '🏭',
-    'Basic Materials': '⛏️',
-    'Real Estate': '🏢',
-    'Utilities': '💡',
-};
-
 function RangeBar({ position }) {
     const pos = Math.max(0, Math.min(100, position || 0));
     return (
@@ -58,7 +41,7 @@ function StockRow({ stock, onClick }) {
                 <RangeBar position={stock.rangePosition} />
                 <div className="stock-row-52w-prices">
                     <span>{fmtMoney(stock.fiftyTwoWeekLow)}</span>
-                    <span className="stock-row-mcap">{fmtCompactMoney(stock.marketCap)}</span>
+                    <span className="stock-row-mcap">{stock.marketCap > 0 ? `Market cap ${fmtCompactMoney(stock.marketCap)}` : ''}</span>
                     <span>{fmtMoney(stock.fiftyTwoWeekHigh)}</span>
                 </div>
             </div>
@@ -181,9 +164,9 @@ export default function SectorScreener({ onSelectTicker }) {
     const sectorData = activeSector ? data.sectors[activeSector] : null;
 
     const TABS = [
-        { key: 'near52High', label: '📈 Near 52W High', desc: 'Stocks trading closest to their 52-week highs' },
-        { key: 'near52Low', label: '📉 Near 52W Low', desc: 'Stocks trading closest to their 52-week lows' },
-        { key: 'topPicks', label: '⭐ Top Picks', desc: 'Highest scores on analyst rating, revenue growth, margin and ROE. A screen, not a recommendation' },
+        { key: 'near52High', label: 'Near 52W High', desc: 'Stocks trading closest to their 52-week highs' },
+        { key: 'near52Low', label: 'Near 52W Low', desc: 'Stocks trading closest to their 52-week lows' },
+        { key: 'topPicks', label: 'Top Picks', desc: 'Highest scores on analyst rating, revenue growth, margin and ROE. A screen, not a recommendation' },
     ];
 
     const activeTabData = TABS.find(t => t.key === activeTab);
@@ -224,7 +207,6 @@ export default function SectorScreener({ onSelectTicker }) {
                         className={`sector-pill ${activeSector === s ? 'active' : ''}`}
                         onClick={() => setActiveSector(s)}
                     >
-                        <span className="sector-pill-icon">{SECTOR_ICONS[s] || '📊'}</span>
                         {s}
                         <span className="sector-pill-count">{data.sectors[s].stockCount}</span>
                     </button>
@@ -235,7 +217,7 @@ export default function SectorScreener({ onSelectTicker }) {
             {sectorData && (
                 <div className="screener-content">
                     <div className="screener-sector-header">
-                        <h3>{SECTOR_ICONS[activeSector] || '📊'} {activeSector}</h3>
+                        <h3>{activeSector}</h3>
                         <span className="sector-stock-count">{sectorData.stockCount} stocks tracked</span>
                     </div>
 
