@@ -4063,3 +4063,6 @@ body {
 .stock-row-info { flex: 1; min-width: 0; margin-right: 12px; }
 .tp-reason-text { white-space: normal; overflow: visible; }
 .tp-reason-icon { display: none; }
+
+/* AdSense marks a slot "unfilled" when it has no ad to show; don't leave a blank gap */
+.ad-container:has(> ins[data-ad-status="unfilled"]) { display: none; }
