@@ -6,6 +6,7 @@ import dotenv from 'dotenv';
 import { resolve, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { valueCompany, defaultAssumptions } from './valuation.js';
+import { rankCategory, PENNY_MAX_PRICE } from './screener.js';
 import YahooFinance from 'yahoo-finance2';
 import NodeCache from 'node-cache';
 
@@ -231,6 +232,11 @@ const median = (arr) => { const s = [...arr].sort((a, b) => a - b); const m = Ma
 const quantile = (arr, q) => { const s = [...arr].sort((a, b) => a - b); const pos = (s.length - 1) * q; const lo = Math.floor(pos); const hi = Math.ceil(pos); return s[lo] + (s[hi] - s[lo]) * (pos - lo); };
 
 // Run async work over a list with a fixed number of requests in flight
+// One more try after a short pause, for brief upstream failures
+async function withRetry(fn) {
+    try { return await fn(); } catch { await new Promise(r => setTimeout(r, 800)); return fn(); }
+}
+
 async function mapPool(items, limit, fn) {
     const out = new Array(items.length);
     let next = 0;
@@ -1223,12 +1229,13 @@ async function buildScreener() {
     const symbolQueue = Array.from(allSymbols);
     const batches = [];
     for (let i = 0; i < symbolQueue.length; i += 50) batches.push(symbolQueue.slice(i, i + 50));
-    const batched = await mapPool(batches, 2, (b) => yahooFinance.quote(b, { return: 'array' }));
+    const batched = await mapPool(batches, 2, (b) => withRetry(() => yahooFinance.quote(b, { return: 'array' })));
     const quoteBySymbol = new Map(batched.filter(Boolean).flat().map(q => [q.symbol, q]));
+    let missing = 0;
     const fetchOne = async (sym) => {
         try {
             const q = quoteBySymbol.get(sym);
-            const data = q?.quoteType === 'EQUITY' ? await yahooFinance.quoteSummary(sym, { modules: ['financialData'] }).catch(() => ({})) : {};
+            const data = q?.quoteType === 'EQUITY' ? await withRetry(() => yahooFinance.quoteSummary(sym, { modules: ['financialData'] })).catch(() => { missing++; return {}; }) : {};
 
             if (!q || !q.regularMarketPrice || !q.fiftyTwoWeekHigh || !q.fiftyTwoWeekLow) return;
 
@@ -1279,31 +1286,19 @@ async function buildScreener() {
 
     for (const categoryName of order) {
         const symbols = CATEGORIES_TO_FETCH[categoryName] || [];
-        const stocks = symbols.map(s => stockData[s]).filter(Boolean);
+        const stocks = symbols.map(s => stockData[s]).filter(Boolean)
+            .filter(s => categoryName !== 'Penny Stocks' || s.price < PENNY_MAX_PRICE);
 
         if (stocks.length > 0) {
-            const nearHigh = [...stocks].sort((a, b) => b.pctFromHigh - a.pctFromHigh).slice(0, 5);
-            const nearLow = [...stocks].sort((a, b) => a.pctFromLow - b.pctFromLow).slice(0, 5);
-
-            for (const s of stocks) {
-                let score = 0;
-                const reasons = [];
-                if (['buy', 'strong_buy'].includes(s.recommendationKey)) { score += 3; reasons.push("Strong Analyst Rating"); }
-                if ((s.revenueGrowth || 0) > 0.1) { score += 2; reasons.push(">10% Revenue Growth"); }
-                if ((s.profitMargins || 0) > 0.15) { score += 1; reasons.push(">15% Profit Margins"); }
-                if ((s.returnOnEquity || 0) > 0.15) { score += 1; reasons.push(">15% ROE"); }
-                s._topPickScore = score;
-                s.topPickReason = reasons.join(" • ");
-            }
-
-            const topPicks = stocks.filter(x => x._topPickScore > 0).sort((a, b) => b._topPickScore - a._topPickScore).slice(0, 8);
-            sectors[categoryName] = { nearHigh, nearLow, topPicks, stockCount: stocks.length };
+            sectors[categoryName] = rankCategory(stocks);
         }
     }
 
     if (!Object.keys(sectors).length) throw new Error('Screener returned no data');
     const output = { sectors, updatedAt: new Date().toISOString() };
-    cache.set('screener_data', output, 900); // 15 minutes
+    // Keep an incomplete result only briefly, so one bad moment at Yahoo doesn't last 15 minutes
+    missing += allSymbols.size - Object.keys(stockData).length;
+    cache.set('screener_data', output, missing > allSymbols.size * 0.05 ? 60 : 900);
     return output;
 }
 
@@ -1332,9 +1327,15 @@ app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 
 // Serve React app in production
 if (process.env.NODE_ENV === 'production') {
-    app.use(express.static('dist')); // Serve static files from the 'dist' directory
-    app.get('*', (req, res) => { // Catch-all for unhandled routes
-        res.sendFile(join(__dirname, 'dist', 'index.html')); // Serve index.html
+    const dist = join(__dirname, 'dist');
+    // Google's builder gives every file the same 1980 timestamp, so Express's size+date ETag does not
+    // change between releases and browsers would keep an index.html pointing at deleted files.
+    const noValidators = { etag: false, lastModified: false };
+    // Asset names contain a content hash, so they never change; a missing one is a 404, not the app page
+    app.use('/assets', express.static(join(dist, 'assets'), { ...noValidators, immutable: true, maxAge: '1y' }), (req, res) => res.status(404).end());
+    app.use(express.static(dist, { ...noValidators, index: false, maxAge: '1h' }));
+    app.get('*', (req, res) => {
+        res.sendFile(join(dist, 'index.html'), { ...noValidators, cacheControl: false, headers: { 'Cache-Control': 'no-cache' } });
     });
 }
 

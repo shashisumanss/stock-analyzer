@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useRef, useLayoutEffect } from 'react';
 import SearchBar from './components/SearchBar';
 import StockDashboard from './components/StockDashboard';
 import SectorScreener from './components/SectorScreener';
@@ -28,10 +28,17 @@ function ClyvantaLogo({ size = 28 }) {
 function App() {
     const [selectedTicker, setSelectedTicker] = useState(null);
 
+    const homeScroll = useRef(0);
+
     const handleSelectTicker = (ticker) => {
+        homeScroll.current = window.scrollY;
         setSelectedTicker(ticker);
-        window.scrollTo({ top: 0, behavior: 'smooth' });
     };
+
+    // Open a stock at the top; going back returns to where the list was
+    useLayoutEffect(() => {
+        if (selectedTicker) window.scrollTo(0, 0);
+    }, [selectedTicker]);
 
     const handleBack = () => {
         setSelectedTicker(null);
@@ -70,7 +77,7 @@ function App() {
                         </div>
 
                         {/* Sector Screener */}
-                        <SectorScreener onSelectTicker={handleSelectTicker} />
+                        <SectorScreener onSelectTicker={handleSelectTicker} onReady={() => { if (homeScroll.current) window.scrollTo(0, homeScroll.current); homeScroll.current = 0; }} />
                     </div>
                 ) : (
                     <StockDashboard

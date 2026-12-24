@@ -1,4 +1,4 @@
-import React, { useState, useEffect, Suspense } from 'react';
+import React, { useState, useEffect, useRef, Suspense } from 'react';
 import MetricCard from './MetricCard';
 import FairValueGauge from './FairValueGauge';
 import FairValuePanel from './FairValuePanel';
@@ -35,6 +35,14 @@ function FairValueStatus({ state, children }) {
 
 export default function StockDashboard({ ticker, onBack }) {
     const [activeTab, setActiveTab] = useState('Overview');
+    const tabNavRef = useRef(null);
+
+    // On narrow screens the tab bar scrolls sideways: keep the selected tab in view
+    useEffect(() => {
+        const nav = tabNavRef.current;
+        const btn = nav?.querySelector('.tab-btn.active');
+        if (btn) nav.scrollTo({ left: btn.offsetLeft - nav.offsetLeft - (nav.clientWidth - btn.offsetWidth) / 2, behavior: 'smooth' });
+    }, [activeTab]);
     const [quote, setQuote] = useState(null);
     const [financials, setFinancials] = useState(null);
     const [fairValue, setFairValue] = useState(null);
@@ -137,7 +145,7 @@ export default function StockDashboard({ ticker, onBack }) {
             <AdBanner dataAdSlot="5432109876" />
 
             {/* Tab navigation */}
-            <div className="tab-nav">
+            <div className="tab-nav" ref={tabNavRef}>
                 {TABS.map(tab => (
                     <button
                         key={tab}

@@ -4066,3 +4066,28 @@ body {
 
 /* AdSense marks a slot "unfilled" when it has no ad to show; don't leave a blank gap */
 .ad-container:has(> ins[data-ad-status="unfilled"]) { display: none; }
+
+/* ── Touch and small screens ─────────────────────────────────── */
+@media (max-width: 768px), (pointer: coarse) {
+  .tab-btn, .back-btn, .range-btn, .ticker-chip, .sector-pill, .screener-view-tab,
+  .fv-link-btn, .section-card button, .fv-details summary { min-height: 44px; }
+  .fv-link-btn { padding: 0 4px; min-width: 44px; }
+  .fv-details summary { display: flex; align-items: center; gap: 6px; }
+  .fv-toggle, .fv-check { min-height: 44px; }
+  .fv-toggle input, .fv-check input { width: 20px; height: 20px; flex-shrink: 0; }
+  /* iOS zooms the page when a focused field's text is under 16px */
+  .fv-input-box input, .search-input { font-size: 16px; min-height: 44px; }
+}
+@media (max-width: 768px) {
+  /* Fade the edge so it is clear there are more tabs to swipe to */
+  .tab-nav { scroll-padding: 0 48px; -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent); }
+  .tab-nav::after { content: ''; flex: 0 0 28px; }
+}
+@media (max-width: 768px) {
+  .overview-analysis-row { grid-template-columns: minmax(0, 1fr); }
+  .overview-analysis-row > * { min-width: 0; }
+  /* Label and score on one line, bar full width below */
+  .score-item { grid-template-columns: minmax(0, 1fr) auto; gap: 8px 12px; }
+  .score-bar-container { grid-column: 1 / -1; grid-row: 2; }
+  *:has(> .dr-moat-card) { grid-template-columns: minmax(0, 1fr); }
+}

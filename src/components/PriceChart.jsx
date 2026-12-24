@@ -217,7 +217,7 @@ export default function PriceChart({ ticker, currency = 'USD' }) {
         return () => window.removeEventListener('resize', handleResize);
     }, [data, hoveredIdx]);
 
-    const handleMouseMove = (e) => {
+    const handlePointerMove = (e) => {
         if (!canvasRef.current || data.length === 0) return;
         const rect = canvasRef.current.getBoundingClientRect();
         const x = e.clientX - rect.left;
@@ -235,7 +235,7 @@ export default function PriceChart({ ticker, currency = 'USD' }) {
         }
     };
 
-    const handleMouseLeave = () => {
+    const handlePointerLeave = () => {
         setHoveredIdx(null);
         setPriceInfo(null);
     };
@@ -290,9 +290,11 @@ export default function PriceChart({ ticker, currency = 'USD' }) {
                 ) : (
                     <canvas
                         ref={canvasRef}
-                        style={{ width: '100%', height: '360px', cursor: 'crosshair' }}
-                        onMouseMove={handleMouseMove}
-                        onMouseLeave={handleMouseLeave}
+                        style={{ width: '100%', height: '360px', cursor: 'crosshair', touchAction: 'pan-y' }}
+                        onPointerDown={handlePointerMove}
+                        onPointerMove={handlePointerMove}
+                        onPointerLeave={handlePointerLeave}
+                        onPointerCancel={handlePointerLeave}
                     />
                 )}
             </div>

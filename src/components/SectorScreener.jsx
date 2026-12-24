@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import AdBanner from './AdBanner';
 import { fmtMoney, fmtCompactMoney, fmtPct, fmtPctPoints, fmtMultiple } from '../utils/format';
 
@@ -21,7 +21,10 @@ function RangeBar({ position }) {
     );
 }
 
-function StockRow({ stock, onClick }) {
+// Remembers the view and sector while a stock is open, so going back returns to the same list
+const lastView = { tab: 'near52High', sector: null };
+
+function StockRow({ stock, onClick, nearLow = false }) {
     const isPos = (stock.change || 0) >= 0;
     return (
         <div className="screener-stock-row" role="button" tabIndex={0} onClick={() => onClick(stock.symbol)} onKeyDown={e => { if (e.key === "Enter") onClick(stock.symbol); }}>
@@ -46,10 +49,10 @@ function StockRow({ stock, onClick }) {
                 </div>
             </div>
             <div className="stock-row-metrics">
-                {n(stock.pctFromHigh) && (
-                    <span className={`metric-pill ${stock.pctFromHigh > -5 ? 'near-high' : stock.pctFromHigh < -30 ? 'near-low' : ''}`}>
-                        {fmtPctPoints(stock.pctFromHigh, 1, { sign: true })} from 52W High
-                    </span>
+                {nearLow ? n(stock.pctFromLow) && (
+                    <span className="metric-pill near-low">{fmtPctPoints(stock.pctFromLow, 1, { sign: true })} from 52W Low</span>
+                ) : n(stock.pctFromHigh) && (
+                    <span className="metric-pill near-high">{fmtPctPoints(stock.pctFromHigh, 1, { sign: true })} from 52W High</span>
                 )}
                 {n(stock.revenueGrowth) && (
                     <span className={`metric-pill ${stock.revenueGrowth > 0 ? 'positive' : 'negative'}`}>
@@ -65,14 +68,14 @@ function StockRow({ stock, onClick }) {
 }
 
 function TopPickCard({ stock, onClick }) {
-    const upside = n(stock.targetMeanPrice) && stock.price > 0 ? stock.targetMeanPrice / stock.price - 1 : null;
+    const upside = stock.analystUpside;
 
     return (
         <div className="top-pick-card" role="button" tabIndex={0} onClick={() => onClick(stock.symbol)} onKeyDown={e => { if (e.key === "Enter") onClick(stock.symbol); }}>
             <div className="top-pick-header">
                 <div>
                     <span className="top-pick-symbol">{stock.symbol}</span>
-                    {stock.recommendationKey && (
+                    {stock.recommendationKey && stock.recommendationKey !== 'none' && (
                         <span className={`rec-badge rec-${stock.recommendationKey.replaceAll('_', '-')}`}>
                             {stock.recommendationKey.replaceAll('_', ' ')}
                         </span>
@@ -83,7 +86,6 @@ function TopPickCard({ stock, onClick }) {
             <p className="top-pick-name">{stock.name}</p>
             {stock.topPickReason && (
                 <div className="tp-reason">
-                    <span className="tp-reason-icon">⭐</span>
                     <span className="tp-reason-text">{stock.topPickReason}</span>
                 </div>
             )}
@@ -122,25 +124,40 @@ function TopPickCard({ stock, onClick }) {
     );
 }
 
-export default function SectorScreener({ onSelectTicker }) {
+export default function SectorScreener({ onSelectTicker, onReady }) {
     const [data, setData] = useState(null);
     const [loading, setLoading] = useState(true);
-    const [activeTab, setActiveTab] = useState('near52High');
-    const [activeSector, setActiveSector] = useState(null);
+    const [activeTab, setActiveTab] = useState(lastView.tab);
+    const [activeSector, setActiveSector] = useState(lastView.sector);
     const [error, setError] = useState(null);
 
+    useEffect(() => { lastView.tab = activeTab; lastView.sector = activeSector; }, [activeTab, activeSector]);
+
+    useEffect(() => { if (data) onReady?.(); }, [data]);
+
+    // On phones the sector list scrolls sideways: keep the chosen one in view
+    const pillsRef = useRef(null);
     useEffect(() => {
+        const list = pillsRef.current;
+        const pill = list?.querySelector('.sector-pill.active');
+        if (pill) list.scrollTo({ left: pill.offsetLeft - list.offsetLeft - (list.clientWidth - pill.offsetWidth) / 2 });
+    }, [activeSector, data]);
+
+    const load = () => {
+        setLoading(true);
+        setError(null);
         fetch('/api/screener')
             .then(async r => { if (!r.ok) throw new Error(await r.text()); return r.json(); })
             .then(d => {
                 if (d.error) throw new Error(d.error);
                 setData(d);
                 const sectors = Object.keys(d.sectors || {});
-                if (sectors.length > 0) setActiveSector(sectors[0]);
+                setActiveSector(cur => (sectors.includes(cur) ? cur : sectors[0] ?? null));
                 setLoading(false);
             })
             .catch(e => { setError(e.message); setLoading(false); });
-    }, []);
+    };
+    useEffect(load, []);
 
     if (loading) {
         return (
@@ -155,7 +172,8 @@ export default function SectorScreener({ onSelectTicker }) {
     if (error || !data?.sectors) {
         return (
             <div className="screener-error">
-                <p>Unable to load screener data{error ? `: ${error}` : ''}</p>
+                <p>The screener couldn't load its market data.</p>
+                <button className="range-btn active" onClick={load}>Try again</button>
             </div>
         );
     }
@@ -164,11 +182,12 @@ export default function SectorScreener({ onSelectTicker }) {
     const sectorData = activeSector ? data.sectors[activeSector] : null;
 
     const TABS = [
-        { key: 'near52High', label: 'Near 52W High', desc: 'Stocks trading closest to their 52-week highs' },
-        { key: 'near52Low', label: 'Near 52W Low', desc: 'Stocks trading closest to their 52-week lows' },
-        { key: 'topPicks', label: 'Top Picks', desc: 'Highest scores on analyst rating, revenue growth, margin and ROE. A screen, not a recommendation' },
+        { key: 'near52High', label: 'Near 52W High', desc: 'Stocks within 10% of their 52-week high, closest first' },
+        { key: 'near52Low', label: 'Near 52W Low', desc: 'Stocks within 10% of their 52-week low, closest first' },
+        { key: 'topPicks', label: 'Top Picks', desc: 'Up to 8 stocks scoring at least 4 of 7 on analyst rating, revenue growth, margin and ROE; ties rank by analyst upside. A screen, not a recommendation' },
     ];
 
+    const listKey = { near52High: 'nearHigh', near52Low: 'nearLow', topPicks: 'topPicks' }[activeTab];
     const activeTabData = TABS.find(t => t.key === activeTab);
 
     return (
@@ -200,7 +219,7 @@ export default function SectorScreener({ onSelectTicker }) {
             </div>
 
             {/* Sector pills */}
-            <div className="sector-pills">
+            <div className="sector-pills" ref={pillsRef}>
                 {sectors.map(s => (
                     <button
                         key={s}
@@ -208,7 +227,7 @@ export default function SectorScreener({ onSelectTicker }) {
                         onClick={() => setActiveSector(s)}
                     >
                         {s}
-                        <span className="sector-pill-count">{data.sectors[s].stockCount}</span>
+                        <span className="sector-pill-count">{data.sectors[s][listKey].length}</span>
                     </button>
                 ))}
             </div>
@@ -218,11 +237,12 @@ export default function SectorScreener({ onSelectTicker }) {
                 <div className="screener-content">
                     <div className="screener-sector-header">
                         <h3>{activeSector}</h3>
-                        <span className="sector-stock-count">{sectorData.stockCount} stocks tracked</span>
+                        <span className="sector-stock-count">{sectorData[listKey].length} of {sectorData.stockCount} match</span>
                     </div>
 
                     {activeTab === 'near52High' && (
                         <div className="screener-list">
+                            {sectorData.nearHigh.length === 0 && <p className="no-data">Nothing in this group is within 10% of its 52-week high right now.</p>}
                             {sectorData.nearHigh.map(stock => (
                                 <StockRow key={stock.symbol} stock={stock} onClick={onSelectTicker} />
                             ))}
@@ -231,15 +251,16 @@ export default function SectorScreener({ onSelectTicker }) {
 
                     {activeTab === 'near52Low' && (
                         <div className="screener-list">
+                            {sectorData.nearLow.length === 0 && <p className="no-data">Nothing in this group is within 10% of its 52-week low right now.</p>}
                             {sectorData.nearLow.map(stock => (
-                                <StockRow key={stock.symbol} stock={stock} onClick={onSelectTicker} />
+                                <StockRow key={stock.symbol} stock={stock} onClick={onSelectTicker} nearLow />
                             ))}
                         </div>
                     )}
 
                     {activeTab === 'topPicks' && (
                         <div className="top-picks-grid">
-                            {sectorData.topPicks.length === 0 && <p className="no-data">Nothing in this group meets the screening criteria.</p>}
+                            {sectorData.topPicks.length === 0 && <p className="no-data">Nothing in this group scores at least 4 of 7 right now.</p>}
                             {sectorData.topPicks.map(stock => (
                                 <TopPickCard key={stock.symbol} stock={stock} onClick={onSelectTicker} />
                             ))}
