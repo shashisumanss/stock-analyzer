@@ -7,6 +7,7 @@ export default function NewsTab({ ticker }) {
 
     useEffect(() => {
         setLoading(true);
+        setError(null);
         fetch(`/api/news/${ticker}`)
             .then(res => {
                 if (!res.ok) throw new Error('Failed to fetch news');
@@ -37,10 +38,9 @@ export default function NewsTab({ ticker }) {
                                 <h4>{item.title}</h4>
                                 <div className="news-meta">
                                     <span className="news-publisher">{item.publisher}</span>
-                                    {item.providerPublishTime && (
+                                    {item.publishedAt && (
                                         <span className="news-time">
-                                            {/* Convert seconds to readable date/time relatively if recent, else absolute */}
-                                            {formatNewsDate(item.providerPublishTime)}
+                                            {formatNewsDate(item.publishedAt)}
                                         </span>
                                     )}
                                 </div>
@@ -53,12 +53,12 @@ export default function NewsTab({ ticker }) {
     );
 }
 
-function formatNewsDate(timestampSeconds) {
-    const d = new Date(timestampSeconds * 1000);
+function formatNewsDate(iso) {
+    const d = new Date(iso);
     const diff = (new Date() - d) / 1000;
 
-    if (diff < 3600) return `${Math.floor(diff / 60)} mins ago`;
-    if (diff < 86400) return `${Math.floor(diff / 3600)} hours ago`;
-    if (diff < 604800) return `${Math.floor(diff / 86400)} days ago`;
+    if (diff < 3600) return `${Math.max(1, Math.floor(diff / 60))} min ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    if (diff < 604800) return `${Math.floor(diff / 86400)}d ago`;
     return d.toLocaleDateString();
 }

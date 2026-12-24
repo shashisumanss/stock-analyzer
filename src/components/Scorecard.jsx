@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 
 function calcScore(value, thresholds) {
     // thresholds = [bad, ok, good, great] — returns 1-10
-    if (value == null) return null;
+    if (value == null || !Number.isFinite(value)) return null;
     const [bad, ok, good, great] = thresholds;
     if (value >= great) return 10;
     if (value >= good) return 8;
@@ -11,9 +11,11 @@ function calcScore(value, thresholds) {
     return 2;
 }
 
-function calcInverseScore(value, thresholds) {
-    // Lower is better (e.g., P/E, debt)
-    if (value == null) return null;
+function calcInverseScore(value, thresholds, { negative = 'poor' } = {}) {
+    // Lower is better (e.g., P/E, debt). A negative ratio means losses or negative equity,
+    // which is the worst case, not the cheapest: score it 2, or skip it where meaningless.
+    if (value == null || !Number.isFinite(value)) return null;
+    if (value < 0) return negative === 'skip' ? null : 2; // zero (e.g. no debt) stays best-in-class
     const [great, good, ok, bad] = thresholds;
     if (value <= great) return 10;
     if (value <= good) return 8;
@@ -47,7 +49,7 @@ export default function Scorecard({ quote, financials }) {
 
         // 1. Performance: based on position in 52W range and vs moving averages
         let perfScore = null;
-        if (price && high52 && low52) {
+        if (price && high52 && low52 && high52 > low52) {
             const rangePos = (price - low52) / (high52 - low52); // 0 to 1
             let pScore = rangePos * 10;
             if (avg50 && price > avg50) pScore = Math.min(10, pScore + 1);
@@ -58,7 +60,7 @@ export default function Scorecard({ quote, financials }) {
         // 2. Valuation: P/E, PEG, P/B (lower = better)
         const peScore = calcInverseScore(quote?.trailingPE, [12, 18, 25, 40]);
         const pbScore = calcInverseScore(quote?.priceToBook, [1, 3, 5, 10]);
-        const pegScore = calcInverseScore(financials?.defaultKeyStatistics?.pegRatio, [0.5, 1, 1.5, 2.5]);
+        const pegScore = calcInverseScore(financials?.defaultKeyStatistics?.pegRatio, [0.5, 1, 1.5, 2.5], { negative: 'skip' });
         const valScores = [peScore, pbScore, pegScore].filter(s => s != null);
         const valScore = valScores.length > 0 ? Math.round(valScores.reduce((a, b) => a + b) / valScores.length) : null;
 
@@ -78,7 +80,7 @@ export default function Scorecard({ quote, financials }) {
         // 5. Financial Stability: D/E, current ratio, FCF
         const deScore = calcInverseScore(fd.debtToEquity, [20, 50, 100, 200]);
         const crScore = calcScore(fd.currentRatio, [0.5, 1, 1.5, 2]);
-        const fcfScore = fd.freeCashflow > 0 ? calcScore(fd.freeCashflow, [0, 1e8, 1e9, 5e9]) : 2;
+        const fcfScore = fd.freeCashflow == null ? null : fd.freeCashflow > 0 ? calcScore(fd.freeCashflow, [0, 1e8, 1e9, 5e9]) : 2;
         const stabScores = [deScore, crScore, fcfScore].filter(s => s != null);
         const stabScore = stabScores.length > 0 ? Math.round(stabScores.reduce((a, b) => a + b) / stabScores.length) : null;
 

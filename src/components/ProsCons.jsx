@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { fmtPct, fmtMultiple, fmtCompactMoney, isNum } from '../utils/format';
 
 export default function ProsCons({ quote, financials }) {
     const { pros, cons } = useMemo(() => {
@@ -7,64 +8,64 @@ export default function ProsCons({ quote, financials }) {
         const cons = [];
 
         // Revenue Growth
-        if (fd.revenueGrowth != null) {
-            if (fd.revenueGrowth > 0.1) pros.push(`Strong revenue growth of ${(fd.revenueGrowth * 100).toFixed(1)}% year-over-year`);
-            else if (fd.revenueGrowth > 0) pros.push(`Positive revenue growth of ${(fd.revenueGrowth * 100).toFixed(1)}%`);
-            else cons.push(`Revenue declining at ${(fd.revenueGrowth * 100).toFixed(1)}% year-over-year`);
+        if (isNum(fd.revenueGrowth)) {
+            if (fd.revenueGrowth > 0.1) pros.push(`Strong revenue growth of ${fmtPct(fd.revenueGrowth, 1)} year-over-year`);
+            else if (fd.revenueGrowth > 0) pros.push(`Positive revenue growth of ${fmtPct(fd.revenueGrowth, 1)}`);
+            else cons.push(`Revenue declining at ${fmtPct(fd.revenueGrowth, 1)} year-over-year`);
         }
 
         // Earnings Growth
-        if (fd.earningsGrowth != null) {
-            if (fd.earningsGrowth > 0.1) pros.push(`Earnings growing at ${(fd.earningsGrowth * 100).toFixed(1)}%`);
-            else if (fd.earningsGrowth < -0.05) cons.push(`Earnings declining at ${(fd.earningsGrowth * 100).toFixed(1)}%`);
+        if (isNum(fd.earningsGrowth)) {
+            if (fd.earningsGrowth > 0.1) pros.push(`Earnings growing at ${fmtPct(fd.earningsGrowth, 1)}`);
+            else if (fd.earningsGrowth < -0.05) cons.push(`Earnings declining at ${fmtPct(fd.earningsGrowth, 1)}`);
         }
 
         // Profit Margins
-        if (fd.profitMargins != null) {
-            if (fd.profitMargins > 0.2) pros.push(`High profit margins of ${(fd.profitMargins * 100).toFixed(1)}%`);
-            else if (fd.profitMargins < 0.05) cons.push(`Low profit margins of ${(fd.profitMargins * 100).toFixed(1)}%`);
-            else if (fd.profitMargins < 0) cons.push(`Company is unprofitable with ${(fd.profitMargins * 100).toFixed(1)}% margins`);
+        if (isNum(fd.profitMargins)) {
+            if (fd.profitMargins > 0.2) pros.push(`High profit margins of ${fmtPct(fd.profitMargins, 1)}`);
+            else if (fd.profitMargins < 0) cons.push(`Company is unprofitable with ${fmtPct(fd.profitMargins, 1)} margins`);
+            else if (fd.profitMargins < 0.05) cons.push(`Low profit margins of ${fmtPct(fd.profitMargins, 1)}`);
         }
 
         // ROE
-        if (fd.returnOnEquity != null) {
-            if (fd.returnOnEquity > 0.2) pros.push(`Excellent return on equity of ${(fd.returnOnEquity * 100).toFixed(1)}%`);
-            else if (fd.returnOnEquity < 0.05) cons.push(`Weak return on equity at ${(fd.returnOnEquity * 100).toFixed(1)}%`);
+        if (isNum(fd.returnOnEquity)) {
+            if (fd.returnOnEquity > 0.2) pros.push(`Excellent return on equity of ${fmtPct(fd.returnOnEquity, 1)}`);
+            else if (fd.returnOnEquity < 0.05) cons.push(`Weak return on equity at ${fmtPct(fd.returnOnEquity, 1)}`);
         }
 
         // Free Cash Flow
-        if (fd.freeCashflow != null) {
-            if (fd.freeCashflow > 1e9) pros.push(`Strong free cash flow of $${(fd.freeCashflow / 1e9).toFixed(1)}B`);
-            else if (fd.freeCashflow > 0) pros.push(`Positive free cash flow of $${(fd.freeCashflow / 1e6).toFixed(0)}M`);
+        if (isNum(fd.freeCashflow)) {
+            if (fd.freeCashflow > 1e9) pros.push(`Strong free cash flow of ${fmtCompactMoney(fd.freeCashflow, fd.financialCurrency || 'USD')}`);
+            else if (fd.freeCashflow > 0) pros.push(`Positive free cash flow of ${fmtCompactMoney(fd.freeCashflow, fd.financialCurrency || 'USD')}`);
             else cons.push('Negative free cash flow — burning cash');
         }
 
         // Debt
-        if (fd.debtToEquity != null) {
-            if (fd.debtToEquity < 30) pros.push(`Low debt-to-equity ratio of ${fd.debtToEquity.toFixed(1)}`);
-            else if (fd.debtToEquity > 150) cons.push(`High debt-to-equity ratio of ${fd.debtToEquity.toFixed(1)}`);
-            else if (fd.debtToEquity > 100) cons.push(`Elevated debt levels with D/E of ${fd.debtToEquity.toFixed(1)}`);
+        if (isNum(fd.debtToEquity)) {
+            if (fd.debtToEquity < 30) pros.push(`Low debt-to-equity ratio of ${fd.debtToEquity.toFixed(1)}%`);
+            else if (fd.debtToEquity > 150) cons.push(`High debt-to-equity ratio of ${fd.debtToEquity.toFixed(1)}%`);
+            else if (fd.debtToEquity > 100) cons.push(`Elevated debt levels with D/E of ${fd.debtToEquity.toFixed(1)}%`);
         }
 
         // Current Ratio
-        if (fd.currentRatio != null) {
+        if (isNum(fd.currentRatio)) {
             if (fd.currentRatio > 2) pros.push(`Strong liquidity with current ratio of ${fd.currentRatio.toFixed(2)}`);
             else if (fd.currentRatio < 1) cons.push(`Liquidity risk — current ratio below 1.0 (${fd.currentRatio.toFixed(2)})`);
         }
 
         // Valuation (P/E)
-        if (quote?.trailingPE != null) {
-            if (quote.trailingPE < 15) pros.push(`Attractive valuation with P/E of ${quote.trailingPE.toFixed(1)}`);
-            else if (quote.trailingPE > 40) cons.push(`Premium valuation with P/E of ${quote.trailingPE.toFixed(1)}`);
+        if (isNum(quote?.trailingPE)) {
+            if (quote.trailingPE > 0 && quote.trailingPE < 15) pros.push(`Attractive valuation with P/E of ${fmtMultiple(quote.trailingPE)}`);
+            else if (quote.trailingPE > 40) cons.push(`Premium valuation with P/E of ${fmtMultiple(quote.trailingPE)}`);
         }
 
         // Dividend
         if (quote?.dividendYield != null && quote.dividendYield > 0.02) {
-            pros.push(`Pays dividend yield of ${(quote.dividendYield * 100).toFixed(2)}%`);
+            pros.push(`Pays dividend yield of ${fmtPct(quote.dividendYield, 2)}`);
         }
 
         // Beta / Volatility
-        if (quote?.beta != null) {
+        if (isNum(quote?.beta)) {
             if (quote.beta > 1.5) cons.push(`High volatility with beta of ${quote.beta.toFixed(2)}`);
             else if (quote.beta < 0.8) pros.push(`Low volatility with beta of ${quote.beta.toFixed(2)}`);
         }

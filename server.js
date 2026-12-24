@@ -1,10 +1,11 @@
 import express from 'express';
 import compression from 'compression';
 import cors from 'cors';
+import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
 import { resolve, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
-import { calculateFairValue } from './valuation.js';
+import { valueCompany, defaultAssumptions } from './valuation.js';
 import YahooFinance from 'yahoo-finance2';
 import NodeCache from 'node-cache';
 
@@ -13,14 +14,43 @@ dotenv.config();
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = process.env.PORT || 3001;
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
 const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey'] });
 
 // General cache configuration
 const cache = new NodeCache({ stdTTL: 60, checkperiod: 120 }); // 1 min default TTL
 
 app.use(compression());
-app.use(cors());
-app.use(express.json());
+app.disable('x-powered-by');
+app.set('trust proxy', 1); // Cloud Run puts one proxy in front; needed for per-client rate limits
+
+// The app and API share an origin, so cross-origin access is off unless explicitly allowed
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map(o => o.trim()).filter(Boolean);
+app.use(cors({ origin: allowedOrigins.length ? allowedOrigins : false }));
+
+app.use('/api', rateLimit({
+    windowMs: 60_000,
+    limit: Number(process.env.RATE_LIMIT_PER_MINUTE) || 120,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Too many requests. Please wait a minute and try again.' },
+}));
+
+// Normalise and validate ticker symbols before any route runs (BRK.B → BRK-B for Yahoo)
+app.param('ticker', (req, res, next, raw) => {
+    let t = String(raw).trim().toUpperCase();
+    if (/^[A-Z]{1,5}\.[AB]$/.test(t)) t = t.replace('.', '-');
+    if (!/^[A-Z0-9^][A-Z0-9.\-=^]{0,14}$/.test(t)) return res.status(400).json({ error: 'Invalid ticker symbol' });
+    req.params.ticker = t;
+    next();
+});
+
+// Concurrent requests for the same expensive job share one run
+const inflight = new Map();
+function once(key, fn) {
+    if (!inflight.has(key)) inflight.set(key, fn().finally(() => inflight.delete(key)));
+    return inflight.get(key);
+}
 
 // Helper for generating consistent responses that mirror the old Python output
 function handleAsync(fn) {
@@ -28,8 +58,12 @@ function handleAsync(fn) {
         try {
             await fn(req, res, next);
         } catch (err) {
-            console.error(err.message);
-            res.status(500).json({ error: err.message });
+            const msg = err?.message || 'Unknown error';
+            console.error(`${req.method} ${req.path}:`, msg.slice(0, 300));
+            if (/not found|No quote found|No fundamentals|No data found/i.test(msg)) {
+                return res.status(404).json({ error: `No data found for ${req.params.ticker || 'this request'}` });
+            }
+            res.status(502).json({ error: 'Market data is temporarily unavailable. Please try again shortly.' });
         }
     };
 }
@@ -71,6 +105,10 @@ function mapIncome(r) {
         costOfRevenue,
         sga: num(r.sellingGeneralAndAdministration),
         rnd: num(r.researchAndDevelopment),
+        eps: null, // filled by addApproxEps
+        dilutedNetIncome: num(r.dilutedNIAvailtoComStockholders),
+        interestExpense: num(r.interestExpense),
+        taxRate: num(r.taxRateForCalcs),
     };
 }
 
@@ -87,6 +125,8 @@ function mapCashflow(r) {
         issuanceOfDebt: num(r.issuanceOfDebt),
         shareRepurchase: num(r.repurchaseOfCapitalStock),
         dividendsPaid: firstNum(r.cashDividendsPaid, r.commonStockDividendPaid),
+        sbc: num(r.stockBasedCompensation),
+        dAndA: firstNum(r.depreciationAndAmortization, r.depreciationAmortizationDepletion, r.reconciledDepreciation),
     };
 }
 
@@ -109,6 +149,22 @@ function mapBalance(r) {
     };
 }
 
+// Yahoo no longer returns reported EPS, so approximate it: diluted net income / average shares.
+// Skipped when share counts don't line up (stock splits, multi-class shares, ADRs).
+function addApproxEps(incomeRows, annualRows, sharesOut) {
+    const shares = new Map(annualRows.map(r => [toIso(r.date), num(r.ordinarySharesNumber)]));
+    const ok = (a, b) => a > 0 && b > 0 && a / b < 1.5 && b / a < 1.5;
+    let reference = sharesOut;
+    for (let i = 0; i < incomeRows.length; i++) {
+        const end = shares.get(incomeRows[i].endDate);
+        if (!ok(end, reference)) break;
+        const begin = incomeRows[i + 1] ? shares.get(incomeRows[i + 1].endDate) : null;
+        const avg = ok(begin, end) ? (begin + end) / 2 : end;
+        if (incomeRows[i].dilutedNetIncome != null) incomeRows[i].eps = incomeRows[i].dilutedNetIncome / avg;
+        reference = end;
+    }
+}
+
 // A row of module 'all' holds income, balance and cash-flow fields together.
 const hasAny = (r, keys) => keys.some(k => num(r[k]) != null);
 
@@ -116,9 +172,10 @@ async function getStatements(ticker, { quarterly = true } = {}) {
     const cacheKey = `statements_${ticker}_${quarterly}`;
     if (cache.has(cacheKey)) return cache.get(cacheKey);
 
-    const [annual, quarterlyRows] = await Promise.all([
+    const [annual, quarterlyRows, q] = await Promise.all([
         fetchTimeSeries(ticker, 'annual', 'all', 5),
         quarterly ? fetchTimeSeries(ticker, 'quarterly', 'financials', 2) : Promise.resolve([]),
+        yahooFinance.quote(ticker).catch(() => null),
     ]);
 
     const result = {
@@ -128,8 +185,118 @@ async function getStatements(ticker, { quarterly = true } = {}) {
         balanceSheet: annual.filter(r => hasAny(r, ['totalAssets'])).slice(0, 4).map(mapBalance),
     };
 
-    cache.set(cacheKey, result, 3600);
+    if (q?.marketCap && q?.regularMarketPrice) addApproxEps(result.incomeStatement, annual, q.marketCap / q.regularMarketPrice);
+
+    if (annual.length) cache.set(cacheKey, result, 3600);
     return result;
+}
+
+const SECTOR_PEERS = {
+    "Technology": ["AAPL", "MSFT", "GOOGL", "META", "NVDA", "AMZN", "CRM", "ADBE", "ORCL", "INTC"],
+    "Financial Services": ["JPM", "BAC", "GS", "MS", "WFC", "C", "BLK", "SCHW", "AXP", "USB"],
+    "Healthcare": ["JNJ", "UNH", "PFE", "ABBV", "MRK", "TMO", "ABT", "LLY", "BMY", "AMGN"],
+    "Consumer Cyclical": ["AMZN", "TSLA", "HD", "NKE", "MCD", "SBUX", "TGT", "LOW", "TJX", "BKNG"],
+    "Communication Services": ["GOOGL", "META", "DIS", "NFLX", "CMCSA", "T", "VZ", "TMUS", "CHTR", "SPOT"],
+    "Consumer Defensive": ["PG", "KO", "PEP", "WMT", "COST", "CL", "MDLZ", "PM", "MO", "GIS"],
+    "Energy": ["XOM", "CVX", "COP", "EOG", "SLB", "MPC", "PSX", "VLO", "OXY", "FANG"],
+    "Industrials": ["UNP", "HON", "UPS", "BA", "CAT", "DE", "GE", "MMM", "LMT", "RTX"],
+    "Basic Materials": ["LIN", "APD", "SHW", "ECL", "DD", "NEM", "FCX", "NUE", "VMC", "MLM"],
+    "Real Estate": ["AMT", "PLD", "CCI", "EQIX", "SPG", "PSA", "O", "WELL", "DLR", "AVB"],
+    "Utilities": ["NEE", "DUK", "SO", "D", "AEP", "SRE", "EXC", "XEL", "ED", "WEC"]
+};
+
+// Industry groups where sector peers would be misleading (e.g. a bank vs. BlackRock or Visa)
+const INDUSTRY_PEERS = [
+    { match: /^Banks/, peers: ["JPM", "BAC", "WFC", "C", "USB", "PNC", "TFC", "GS", "MS", "COF"] },
+    { match: /^Insurance/, peers: ["CB", "TRV", "PGR", "ALL", "AIG", "MET", "PRU", "AFL", "HIG", "CINF"] },
+    { match: /^REIT/, peers: ["PLD", "AMT", "EQIX", "SPG", "PSA", "O", "WELL", "DLR", "VICI", "EXR"] },
+    { match: /^Semiconductors/, peers: ["NVDA", "AMD", "AVGO", "QCOM", "TXN", "INTC", "MU", "ADI", "AMAT", "LRCX"] },
+    { match: /^Software/, peers: ["MSFT", "ORCL", "CRM", "ADBE", "NOW", "INTU", "PANW", "SNPS", "CDNS", "WDAY"] },
+    { match: /^Credit Services/, peers: ["V", "MA", "AXP", "COF", "PYPL", "SYF"] },
+    { match: /^Internet Content/, peers: ["GOOGL", "META", "NFLX", "AMZN", "MSFT", "PINS", "SNAP", "RDDT", "SPOT", "BIDU"] },
+    { match: /^Consumer Electronics/, peers: ["MSFT", "GOOGL", "META", "AMZN", "NVDA", "SONY", "DELL", "HPQ", "LOGI"] },
+    { match: /^Auto Manufacturers/, peers: ["TSLA", "TM", "GM", "F", "STLA", "HMC", "RIVN", "LCID", "LI", "NIO"] },
+    { match: /^Beverages/, peers: ["KO", "PEP", "KDP", "MNST", "CELH", "STZ", "DEO", "BF-B"] },
+    { match: /^Internet Retail/, peers: ["AMZN", "BABA", "PDD", "MELI", "EBAY", "ETSY", "CHWY", "JD", "CPNG"] },
+    { match: /^Oil & Gas/, peers: ["XOM", "CVX", "COP", "EOG", "OXY", "FANG", "DVN", "MPC", "PSX"] },
+];
+
+function getPeerSymbols(ticker, sector, industry) {
+    const group = INDUSTRY_PEERS.find(g => g.match.test(industry || ''));
+    const pool = group ? group.peers : (SECTOR_PEERS[sector] || []);
+    return pool.filter(s => s !== ticker);
+}
+
+const median = (arr) => { const s = [...arr].sort((a, b) => a - b); const m = Math.floor(s.length / 2); return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const quantile = (arr, q) => { const s = [...arr].sort((a, b) => a - b); const pos = (s.length - 1) * q; const lo = Math.floor(pos); const hi = Math.ceil(pos); return s[lo] + (s[hi] - s[lo]) * (pos - lo); };
+
+// Run async work over a list with a fixed number of requests in flight
+async function mapPool(items, limit, fn) {
+    const out = new Array(items.length);
+    let next = 0;
+    const worker = async () => { while (next < items.length) { const i = next++; out[i] = await fn(items[i]).catch(() => null); } };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+    return out;
+}
+
+// Live peer multiples: median and interquartile range, with outliers removed
+async function getPeerMultiples(ticker, sector, industry) {
+    const symbols = getPeerSymbols(ticker, sector, industry).slice(0, 10);
+    const cacheKey = `peer_multiples_${symbols.join(',')}`;
+    if (cache.has(cacheKey)) return cache.get(cacheKey);
+    if (!symbols.length) return { source: 'benchmark', peers: [] };
+
+    const quotes = await yahooFinance.quote(symbols, { return: 'array' }).catch(() => []);
+    const stats = await mapPool(symbols, 5, (sym) => yahooFinance.quoteSummary(sym, { modules: ['defaultKeyStatistics'] }));
+    const rows = symbols.map((sym, i) => {
+        const q = quotes.find(x => x.symbol === sym) || {};
+        const ks = stats[i]?.defaultKeyStatistics || {};
+        // Yahoo divides USD prices by foreign-currency statements for ADRs, so their EV and book
+        // multiples are wrong by the FX rate. Forward P/E is per ADR in USD and stays usable.
+        const same = !q.financialCurrency || q.financialCurrency === q.currency;
+        return { symbol: q.symbol, forwardPE: q.forwardPE, priceToBook: same ? q.priceToBook : null, evEbitda: same ? ks.enterpriseToEbitda : null, evRevenue: same ? ks.enterpriseToRevenue : null };
+    }).filter(r => r.symbol);
+
+    const CAPS = { forwardPE: 80, priceToBook: 30, evEbitda: 50, evRevenue: 30 };
+    const result = { source: 'peers', peers: rows.map(r => r.symbol) };
+    let usable = 0;
+    for (const [key, cap] of Object.entries(CAPS)) {
+        const vals = rows.map(r => r[key]).filter(v => typeof v === 'number' && Number.isFinite(v) && v > 0 && v < cap);
+        if (vals.length >= 3) {
+            result[key] = { median: median(vals), p25: quantile(vals, 0.25), p75: quantile(vals, 0.75), n: vals.length };
+            usable++;
+        }
+    }
+    if (!usable) result.source = 'benchmark';
+    else cache.set(cacheKey, result, 6 * 3600);
+    return result;
+}
+
+// FX rate to convert financial-statement currency into the trading currency (e.g. TWD → USD for TSM)
+async function getFxRate(from, to) {
+    if (!from || !to || from === to) return 1;
+    const key = `fx_${from}${to}`;
+    if (cache.has(key)) return cache.get(key);
+    try {
+        const q = await yahooFinance.quote(`${from}${to}=X`);
+        const rate = typeof q.regularMarketPrice === 'number' && q.regularMarketPrice > 0 ? q.regularMarketPrice : null;
+        if (rate) cache.set(key, rate, 3600);
+        return rate;
+    } catch {
+        return null;
+    }
+}
+
+async function getRiskFreeRate() {
+    if (cache.has('risk_free')) return cache.get('risk_free');
+    try {
+        const q = await yahooFinance.quote('^TNX');
+        const rate = typeof q.regularMarketPrice === 'number' && q.regularMarketPrice > 0 ? q.regularMarketPrice / 100 : null;
+        if (rate) cache.set('risk_free', rate, 3600);
+        return rate;
+    } catch {
+        return null;
+    }
 }
 
 // ─── Quote ───────────────────────────────────────────────────
@@ -138,7 +305,12 @@ app.get('/api/quote/:ticker', handleAsync(async (req, res) => {
     const cacheKey = `quote_${ticker}`;
     if (cache.has(cacheKey)) return res.json(cache.get(cacheKey));
 
-    const quoteRaw = await yahooFinance.quote(ticker);
+    const [quoteRaw, extra] = await Promise.all([
+        yahooFinance.quote(ticker),
+        yahooFinance.quoteSummary(ticker, { modules: ['summaryDetail', 'assetProfile'] }).catch(() => ({})),
+    ]);
+    if (!quoteRaw || !quoteRaw.symbol) return res.status(404).json({ error: `No quote found for ${ticker}` });
+    const sd = extra.summaryDetail || {};
 
     const quote = {
         symbol: quoteRaw.symbol,
@@ -160,10 +332,19 @@ app.get('/api/quote/:ticker', handleAsync(async (req, res) => {
         forwardPE: quoteRaw.forwardPE,
         eps: quoteRaw.epsTrailingTwelveMonths,
         forwardEps: quoteRaw.epsForward,
-        dividendYield: quoteRaw.trailingAnnualDividendYield,
+        dividendYield: sd.dividendYield ?? null,
         dividendRate: quoteRaw.trailingAnnualDividendRate,
-        exchange: quoteRaw.exchange || '',
-        currency: quoteRaw.currency || 'USD'
+        exchange: quoteRaw.fullExchangeName || quoteRaw.exchange || '',
+        currency: quoteRaw.currency || 'USD',
+        quoteType: quoteRaw.quoteType,
+        // Not meaningful for ADRs: Yahoo mixes the USD price with foreign-currency book value
+        priceToBook: !quoteRaw.financialCurrency || (quoteRaw.financialCurrency === quoteRaw.currency && quoteRaw.priceToBook > 0.02) ? quoteRaw.priceToBook : null,
+        bookValue: quoteRaw.bookValue,
+        fiftyDayAverage: quoteRaw.fiftyDayAverage,
+        twoHundredDayAverage: quoteRaw.twoHundredDayAverage,
+        beta: sd.beta,
+        sector: extra.assetProfile?.sector || '',
+        industry: extra.assetProfile?.industry || ''
     };
 
     cache.set(cacheKey, quote, 60); // 1 minute
@@ -208,7 +389,8 @@ app.get('/api/financials/:ticker', handleAsync(async (req, res) => {
             quickRatio: financialData.quickRatio,
             returnOnEquity: financialData.returnOnEquity,
             returnOnAssets: financialData.returnOnAssets,
-            revenuePerShare: financialData.revenuePerShare
+            revenuePerShare: financialData.revenuePerShare,
+            financialCurrency: financialData.financialCurrency || null
         },
         defaultKeyStatistics: {
             enterpriseValue: defaultKeyStatistics.enterpriseValue,
@@ -233,113 +415,164 @@ app.get('/api/financials/:ticker', handleAsync(async (req, res) => {
 }));
 
 // ─── Fair Value ──────────────────────────────────────────────
-app.get('/api/fair-value/:ticker', handleAsync(async (req, res) => {
-    const ticker = req.params.ticker.toUpperCase();
-    const cacheKey = `fairvalue_${ticker}`;
-    if (cache.has(cacheKey)) return res.json(cache.get(cacheKey));
-
-    const modules = ['financialData', 'defaultKeyStatistics'];
-    const [quoteRaw, data] = await Promise.all([
+// Gathers everything the valuation engine needs. The client receives the inputs and the
+// default assumptions too, so it can re-run the same engine when the user edits them.
+async function buildValuationInputs(ticker) {
+    const modules = ['financialData', 'defaultKeyStatistics', 'summaryDetail', 'assetProfile', 'earningsTrend'];
+    const [q, data, statements, riskFreeRate] = await Promise.all([
         yahooFinance.quote(ticker),
-        yahooFinance.quoteSummary(ticker, { modules })
+        yahooFinance.quoteSummary(ticker, { modules }).catch(() => ({})),
+        getStatements(ticker, { quarterly: false }),
+        getRiskFreeRate(),
     ]);
+    if (!q || !q.symbol) throw new Error(`No quote found for ${ticker}`);
 
     const fd = data.financialData || {};
     const ks = data.defaultKeyStatistics || {};
+    const sd = data.summaryDetail || {};
+    const sector = data.assetProfile?.sector || '';
+    const industry = data.assetProfile?.industry || '';
+    const price = num(q.regularMarketPrice);
+    const marketCap = num(q.marketCap);
 
-    const quote = {
-        symbol: quoteRaw.symbol,
-        regularMarketPrice: quoteRaw.regularMarketPrice,
-        epsTrailingTwelveMonths: quoteRaw.epsTrailingTwelveMonths,
-        epsForward: quoteRaw.epsForward,
-        bookValue: quoteRaw.bookValue,
-        sharesOutstanding: quoteRaw.sharesOutstanding,
-        marketCap: quoteRaw.marketCap
-    };
+    // Market cap / price counts every share class (quote.sharesOutstanding can cover one class only)
+    const sharesOut = marketCap && price ? marketCap / price : firstNum(ks.impliedSharesOutstanding, q.sharesOutstanding);
 
-    const financials = {
-        financialData: {
-            freeCashflow: fd.freeCashflow,
-            revenueGrowth: fd.revenueGrowth,
-            earningsGrowth: fd.earningsGrowth,
-            totalCash: fd.totalCash,
-            totalDebt: fd.totalDebt,
-            ebitda: fd.ebitda,
-            profitMargins: fd.profitMargins
+    // Pair revenue and FCF by fiscal year so margins use matching periods
+    const income = statements.incomeStatement;
+    const cashflow = statements.cashflowStatement;
+    const cfByDate = new Map(cashflow.map(c => [c.endDate, c]));
+    const paired = income.filter(i => cfByDate.has(i.endDate));
+
+    const trendNextYear = (data.earningsTrend?.trend || []).find(t => t.period === '+1y');
+
+    // Statements are in the reporting currency; price, EPS and dividends are in the trading currency
+    const tradingCurrency = q.currency || 'USD';
+    const reportingCurrency = fd.financialCurrency || q.financialCurrency || tradingCurrency;
+    const fx = await getFxRate(reportingCurrency, tradingCurrency);
+    if (fx == null) throw new Error(`No FX rate for ${reportingCurrency}/${tradingCurrency}`);
+    const cv = (v) => (typeof v === 'number' && Number.isFinite(v) ? v * fx : null);
+    const equity = statements.balanceSheet[0]?.totalEquity ?? null;
+    // Quote bookValue is unreliable for ADRs, so derive book value per share from the balance sheet then,
+    // or when it disagrees badly (BRK-B is quoted with the Class A book value).
+    const derivedBvps = equity != null && sharesOut ? cv(equity) / sharesOut : null;
+    const quoteBvps = reportingCurrency === tradingCurrency ? num(q.bookValue) : null;
+    const quoteOk = quoteBvps != null && (derivedBvps == null || (derivedBvps > 0 && quoteBvps / derivedBvps > 0.5 && quoteBvps / derivedBvps < 2));
+    const bvps = quoteOk ? quoteBvps : derivedBvps;
+    const peerMultiples = q.quoteType === 'EQUITY' ? await getPeerMultiples(ticker, sector, industry) : { source: 'benchmark', peers: [] };
+
+    return {
+        symbol: q.symbol,
+        name: q.longName || q.shortName || q.symbol,
+        quoteType: q.quoteType,
+        currency: q.currency || 'USD',
+        sector,
+        industry,
+        price,
+        marketCap,
+        sharesOut,
+        beta: num(sd.beta),
+        reportingCurrency,
+        fxRate: fx,
+        revenue: cv(firstNum(fd.totalRevenue, income[0]?.totalRevenue)),
+        revenueHistory: paired.map(i => cv(i.totalRevenue)),
+        fcfHistory: paired.map(i => cv(cfByDate.get(i.endDate).freeCashFlow)),
+        ebitda: cv(firstNum(fd.ebitda, income[0]?.ebitda)),
+        netIncome: cv(income[0]?.netIncome),
+        interestExpense: cv(income[0]?.interestExpense),
+        taxRate: income[0]?.taxRate ?? null,
+        sbc: cv(cashflow[0]?.sbc),
+        dAndA: cv(cashflow[0]?.dAndA),
+        totalDebt: cv(num(fd.totalDebt)),
+        totalCash: cv(num(fd.totalCash)),
+        epsTTM: num(q.epsTrailingTwelveMonths),
+        epsForward: num(q.epsForward),
+        bvps,
+        roe: num(fd.returnOnEquity),
+        dividendPerShare: firstNum(sd.dividendRate, q.trailingAnnualDividendRate),
+        payoutRatio: num(sd.payoutRatio),
+        consensusRevenueGrowth: num(trendNextYear?.revenueEstimate?.growth),
+        consensusEpsGrowth: num(trendNextYear?.growth),
+        riskFreeRate,
+        peerMultiples,
+        analystTargets: {
+            low: num(fd.targetLowPrice),
+            mean: num(fd.targetMeanPrice),
+            median: num(fd.targetMedianPrice),
+            high: num(fd.targetHighPrice),
+            count: num(fd.numberOfAnalystOpinions),
         },
-        defaultKeyStatistics: {
-            enterpriseValue: ks.enterpriseValue,
-            sharesOutstanding: ks.sharesOutstanding
-        }
+        fiftyTwoWeekLow: num(q.fiftyTwoWeekLow),
+        fiftyTwoWeekHigh: num(q.fiftyTwoWeekHigh),
     };
+}
 
-    const result = calculateFairValue(quote, financials, null);
-    cache.set(cacheKey, result, 3600); // 1 hour
-    res.json(result);
+async function getFairValue(ticker) {
+    const cacheKey = `fairvalue_${ticker}`;
+    if (cache.has(cacheKey)) return cache.get(cacheKey);
+    return once(cacheKey, () => computeFairValue(ticker, cacheKey));
+}
+
+async function computeFairValue(ticker, cacheKey) {
+    const inputs = await buildValuationInputs(ticker);
+    const assumptions = inputs.quoteType === 'EQUITY' ? defaultAssumptions(inputs) : null;
+    const result = valueCompany(inputs, assumptions);
+    const payload = { inputs, assumptions, result };
+    cache.set(cacheKey, payload, 3600);
+    return payload;
+}
+
+app.get('/api/fair-value/:ticker', handleAsync(async (req, res) => {
+    res.json(await getFairValue(req.params.ticker.toUpperCase()));
 }));
 
 // ─── Price History ───────────────────────────────────────────
 app.get('/api/history/:ticker', handleAsync(async (req, res) => {
     const ticker = req.params.ticker.toUpperCase();
-    let { range = '1y', interval = '1d' } = req.query;
-
-    // Format yf2 compatible dates. Map '1y' -> period1 (Date - 1 yr), period2 (now)
-    const end = new Date();
-    const start = new Date();
-
-    if (range === '1mo') start.setMonth(start.getMonth() - 1);
-    else if (range === '3mo') start.setMonth(start.getMonth() - 3);
-    else if (range === '6mo') start.setMonth(start.getMonth() - 6);
-    else if (range === '1y') start.setFullYear(start.getFullYear() - 1);
-    else if (range === '2y') start.setFullYear(start.getFullYear() - 2);
-    else if (range === '5y') start.setFullYear(start.getFullYear() - 5);
-    else if (range === 'max') start.setFullYear(start.getFullYear() - 20); // Fallback to 20 YRS
-    else start.setFullYear(start.getFullYear() - 1);
+    const RANGE_MONTHS = { '1mo': 1, '3mo': 3, '6mo': 6, '1y': 12, '2y': 24, '5y': 60, max: 240 };
+    const range = req.query.range === '5d' || RANGE_MONTHS[req.query.range] ? req.query.range : '1y';
+    const intraday = range === '5d';
+    const interval = intraday ? '15m' : ['1d', '1wk', '1mo'].includes(req.query.interval) ? req.query.interval : '1d';
 
     const cacheKey = `history_${ticker}_${range}_${interval}`;
     if (cache.has(cacheKey)) return res.json(cache.get(cacheKey));
 
-    const options = { period1: start, period2: end, interval: interval === '1mo' ? '1mo' : interval === '1wk' ? '1wk' : '1d' };
-    const historyData = await yahooFinance.historical(ticker, options);
+    const period1 = new Date();
+    if (intraday) period1.setDate(period1.getDate() - 7);
+    else period1.setMonth(period1.getMonth() - RANGE_MONTHS[range]);
 
-    const mapped = historyData.map(row => ({
-        time: row.date.toISOString().split('T')[0],
-        open: typeof row.open === 'number' ? Number(row.open.toFixed(2)) : null,
-        high: typeof row.high === 'number' ? Number(row.high.toFixed(2)) : null,
-        low: typeof row.low === 'number' ? Number(row.low.toFixed(2)) : null,
-        close: typeof row.close === 'number' ? Number(row.close.toFixed(2)) : null,
+    const chart = await yahooFinance.chart(ticker, { period1, interval });
+    const r2 = (v) => (typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(v < 1 ? 4 : 2)) : null);
+    const mapped = (chart.quotes || []).filter(row => typeof row.close === 'number').map(row => ({
+        time: intraday ? row.date.toISOString() : row.date.toISOString().split('T')[0],
+        open: r2(row.open),
+        high: r2(row.high),
+        low: r2(row.low),
+        close: r2(row.close),
         volume: row.volume || 0
     }));
 
-    cache.set(cacheKey, mapped, 3600); // 1 hour cache
+    cache.set(cacheKey, mapped, intraday ? 300 : 3600);
     res.json(mapped);
 }));
 
 // ─── News ──────────────────────────────────────────────────────
 app.get('/api/news/:ticker', handleAsync(async (req, res) => {
-    const ticker = req.params.ticker.toUpperCase();
+    const ticker = req.params.ticker;
     const cacheKey = `news_${ticker}`;
     if (cache.has(cacheKey)) return res.json(cache.get(cacheKey));
 
-    try {
-        const newsRaw = await yahooFinance.search(ticker, { newsCount: 5 });
-        const news = newsRaw.news || [];
-
-        const mappedNews = news.map(item => ({
-            title: item.title,
-            publisher: item.publisher,
-            link: item.link,
-            providerPublishTime: item.providerPublishTime,
-            type: item.type,
-            uuid: item.uuid
-        }));
-
-        cache.set(cacheKey, mappedNews, 900); // 15 minutes cache
-        res.json(mappedNews);
-    } catch (err) {
-        // Return empty array on news failure rather than breaking the UI
-        res.json([]);
-    }
+    // Yahoo's search payload no longer matches the library's strict schema, so skip validation
+    const raw = await yahooFinance.search(ticker, { newsCount: 8 }, { validateResult: false });
+    const news = (raw.news || []).filter(n => n.title && /^https?:\/\//.test(n.link || '')).map(n => ({
+        title: n.title,
+        publisher: n.publisher || '',
+        link: n.link,
+        publishedAt: n.providerPublishTime ? new Date(n.providerPublishTime).toISOString() : null,
+        uuid: n.uuid || n.link,
+    }));
+    cache.set(cacheKey, news, 900); // 15 minutes
+    res.json(news);
 }));
 
 // ─── Analyst Ratings & Forecasts ─────────────────────────────
@@ -349,7 +582,11 @@ app.get('/api/analyst/:ticker', handleAsync(async (req, res) => {
     if (cache.has(cacheKey)) return res.json(cache.get(cacheKey));
 
     const modules = ['financialData', 'recommendationTrend', 'earningsHistory', 'earningsTrend'];
-    const data = await yahooFinance.quoteSummary(ticker, { modules });
+    // Funds have no analyst data: that is an empty result, not an error
+    const data = await yahooFinance.quoteSummary(ticker, { modules }).catch(err => {
+        if (/No fundamentals|No data found/i.test(err.message)) return {};
+        throw err;
+    });
     const fd = data.financialData || {};
 
     const result = {
@@ -372,20 +609,32 @@ app.get('/api/analyst/:ticker', handleAsync(async (req, res) => {
         revenueHistory: []
     };
 
-    const earningsHistory = data.earningsHistory?.history || [];
-    earningsHistory.forEach(h => {
-        if (h.quarter) {
-            const yearStr = (h.quarter.toISOString ? h.quarter.toISOString().split('-')[0] : String(h.quarter));
-            if (h.epsActual) result.epsHistory.push({ year: yearStr, value: h.epsActual, type: 'actual' });
-        }
-    });
+    // Annual actuals from reported statements, then consensus for the current and next fiscal year.
+    // (Quarterly EPS must not be mixed with annual estimates on one chart.)
+    const [statements, q] = await Promise.all([
+        getStatements(ticker, { quarterly: false }),
+        yahooFinance.quote(ticker).catch(() => ({})),
+    ]);
+    const tradingCurrency = q.currency || 'USD';
+    const reportingCurrency = fd.financialCurrency || tradingCurrency;
+    result.revenueCurrency = reportingCurrency;
+    result.epsCurrency = tradingCurrency;
 
-    if (data.earningsTrend?.trend) {
-        data.earningsTrend.trend.forEach(t => {
-            if (t.period && t.period.includes('+1y') && t.earningsEstimate?.avg) {
-                result.epsHistory.push({ year: 'Forward', value: t.earningsEstimate.avg, type: 'estimate' });
-            }
-        });
+    const actual = [...statements.incomeStatement].reverse(); // oldest first
+    const lastFy = actual.length ? new Date(actual[actual.length - 1].endDate).getFullYear() : null;
+    for (const row of actual) {
+        const fy = `FY${new Date(row.endDate).getFullYear()}`;
+        if (row.totalRevenue != null) result.revenueHistory.push({ year: fy, value: row.totalRevenue, type: 'actual' });
+        // Per ordinary share in the reporting currency, so skip it for ADRs
+        if (row.eps != null && reportingCurrency === tradingCurrency) result.epsHistory.push({ year: fy, value: row.eps, type: 'actual' });
+    }
+    for (const t of data.earningsTrend?.trend || []) {
+        if (t.period !== '0y' && t.period !== '+1y') continue;
+        const endYear = t.endDate ? new Date(t.endDate).getFullYear() : null;
+        if (endYear != null && lastFy != null && endYear <= lastFy) continue; // already reported
+        const label = endYear != null ? `FY${endYear}E` : (t.period === '0y' ? 'Current FY' : 'Next FY');
+        if (t.revenueEstimate?.avg != null) result.revenueHistory.push({ year: label, value: t.revenueEstimate.avg, type: 'estimate' });
+        if (t.earningsEstimate?.avg != null) result.epsHistory.push({ year: label, value: t.earningsEstimate.avg, type: 'estimate' });
     }
 
     cache.set(cacheKey, result, 86400); // 24 hours
@@ -402,59 +651,41 @@ app.get('/api/peers/:ticker', handleAsync(async (req, res) => {
     const sector = data.assetProfile?.sector || '';
     const industry = data.assetProfile?.industry || '';
 
-    // Map of well-known sector peers
-    const SECTOR_PEERS = {
-        "Technology": ["AAPL", "MSFT", "GOOGL", "META", "NVDA", "AMZN", "CRM", "ADBE", "ORCL", "INTC"],
-        "Financial Services": ["JPM", "BAC", "GS", "MS", "WFC", "C", "BLK", "SCHW", "AXP", "USB"],
-        "Healthcare": ["JNJ", "UNH", "PFE", "ABBV", "MRK", "TMO", "ABT", "LLY", "BMY", "AMGN"],
-        "Consumer Cyclical": ["AMZN", "TSLA", "HD", "NKE", "MCD", "SBUX", "TGT", "LOW", "TJX", "BKNG"],
-        "Communication Services": ["GOOGL", "META", "DIS", "NFLX", "CMCSA", "T", "VZ", "TMUS", "CHTR", "SPOT"],
-        "Consumer Defensive": ["PG", "KO", "PEP", "WMT", "COST", "CL", "MDLZ", "PM", "MO", "GIS"],
-        "Energy": ["XOM", "CVX", "COP", "EOG", "SLB", "MPC", "PSX", "VLO", "OXY", "PXD"],
-        "Industrials": ["UNP", "HON", "UPS", "BA", "CAT", "DE", "GE", "MMM", "LMT", "RTX"],
-        "Basic Materials": ["LIN", "APD", "SHW", "ECL", "DD", "NEM", "FCX", "NUE", "VMC", "MLM"],
-        "Real Estate": ["AMT", "PLD", "CCI", "EQIX", "SPG", "PSA", "O", "WELL", "DLR", "AVB"],
-        "Utilities": ["NEE", "DUK", "SO", "D", "AEP", "SRE", "EXC", "XEL", "ED", "WEC"]
-    };
 
-    let peerSymbols = SECTOR_PEERS[sector] || [];
-    peerSymbols = peerSymbols.filter(s => s !== ticker).slice(0, 5);
+    const peerSymbols = getPeerSymbols(ticker, sector, industry).slice(0, 6);
 
     if (peerSymbols.length === 0) {
         return res.json({ sector, industry, peers: [] });
     }
 
-    const peers = [];
-    for (const sym of peerSymbols) {
-        try {
-            const [pQuote, pSumry] = await Promise.all([
-                yahooFinance.quote(sym),
-                yahooFinance.quoteSummary(sym, { modules: ['financialData'] })
-            ]);
-
-            const pf = pSumry.financialData || {};
-
-            peers.push({
-                symbol: pQuote.symbol,
-                name: pQuote.shortName || sym,
-                price: pQuote.regularMarketPrice,
-                marketCap: pQuote.marketCap,
-                trailingPE: pQuote.trailingPE,
-                forwardPE: pQuote.forwardPE,
-                priceToBook: pQuote.priceToBook,
-                dividendYield: pQuote.trailingAnnualDividendYield,
-                revenueGrowth: pf.revenueGrowth,
-                profitMargins: pf.profitMargins,
-                returnOnEquity: pf.returnOnEquity,
-                beta: pf.beta
-            });
-        } catch (e) {
-            // ignore failure for a single peer
-        }
-    }
+    const rows = await mapPool(peerSymbols, 3, async (sym) => {
+        const [pq, ps] = await Promise.all([
+            yahooFinance.quote(sym),
+            yahooFinance.quoteSummary(sym, { modules: ['financialData', 'summaryDetail'] }),
+        ]);
+        if (!pq?.symbol) return null;
+        const pf = ps.financialData || {};
+        const same = !pq.financialCurrency || pq.financialCurrency === pq.currency;
+        return {
+            symbol: pq.symbol,
+            name: pq.shortName || sym,
+            currency: pq.currency || 'USD',
+            price: pq.regularMarketPrice,
+            marketCap: pq.marketCap,
+            trailingPE: pq.trailingPE,
+            forwardPE: pq.forwardPE,
+            priceToBook: same ? pq.priceToBook : null,
+            dividendYield: ps.summaryDetail?.dividendYield ?? null,
+            revenueGrowth: pf.revenueGrowth,
+            profitMargins: pf.profitMargins,
+            returnOnEquity: pf.returnOnEquity,
+            beta: ps.summaryDetail?.beta ?? null,
+        };
+    });
+    const peers = rows.filter(Boolean);
 
     const result = { sector, industry, peers };
-    cache.set(cacheKey, result, 86400); // 24 hours
+    if (peers.length) cache.set(cacheKey, result, 6 * 3600); // 24 hours
     res.json(result);
 }));
 
@@ -464,10 +695,12 @@ app.get('/api/ai-analysis/:ticker', handleAsync(async (req, res) => {
     const cacheKey = `ai_analysis_${ticker}`;
     if (cache.has(cacheKey)) return res.json(cache.get(cacheKey));
 
-    const [quoteRaw, data] = await Promise.all([
-        yahooFinance.quote(ticker).catch(() => ({})),
-        yahooFinance.quoteSummary(ticker, { modules: ['financialData'] }).catch(() => ({}))
+    const [quoteRaw, data, fv] = await Promise.all([
+        yahooFinance.quote(ticker),
+        yahooFinance.quoteSummary(ticker, { modules: ['financialData', 'summaryDetail'] }).catch(() => ({})),
+        getFairValue(ticker).catch(() => null),
     ]);
+    if (!quoteRaw?.symbol) throw new Error(`No quote found for ${ticker}`);
 
     const quote = {
         symbol: quoteRaw.symbol || ticker,
@@ -480,40 +713,55 @@ app.get('/api/ai-analysis/:ticker', handleAsync(async (req, res) => {
         marketCap: quoteRaw.marketCap,
         trailingPE: quoteRaw.trailingPE,
         forwardPE: quoteRaw.forwardPE,
-        dividendRate: quoteRaw.trailingAnnualDividendRate,
-        beta: quoteRaw.beta
+        dividendRate: data.summaryDetail?.dividendRate,
+        beta: data.summaryDetail?.beta,
+        currency: quoteRaw.currency || 'USD'
     };
 
-    const fd = data.financialData || {};
+    const fd = convertMoney(data.financialData || {}, fv?.inputs?.fxRate, FD_MONEY);
 
     // Always generate rule-based analysis
-    const analysis = generateAnalysis(quote, fd);
+    const analysis = generateAnalysis(quote, fd, fv);
 
     // Optionally enhance with Gemini
     const apiKey = process.env.GEMINI_API_KEY;
     if (apiKey && apiKey !== 'your_api_key_here') {
         try {
             const { GoogleGenerativeAI } = await import('@google/generative-ai');
-            const model = new GoogleGenerativeAI(apiKey).getGenerativeModel({ model: 'gemini-2.0-flash' });
-            const prompt = `Stock: ${quote.symbol} ($${quote.price}), P/E: ${quote.trailingPE?.toFixed(1) || 'N/A'}, Margins: ${fd.profitMargins ? (fd.profitMargins * 100).toFixed(1) + '%' : 'N/A'}, Growth: ${fd.revenueGrowth ? (fd.revenueGrowth * 100).toFixed(1) + '%' : 'N/A'}. Give a 2-sentence investment thesis. JSON only: {"summary":"..."}`;
+            const model = new GoogleGenerativeAI(apiKey).getGenerativeModel({ model: GEMINI_MODEL });
+            const prompt = `Stock: ${quote.symbol} ($${quote.price}), P/E: ${quote.trailingPE?.toFixed(1) || 'N/A'}, Margins: ${fd.profitMargins ? (fd.profitMargins * 100).toFixed(1) + '%' : 'N/A'}, Growth: ${fd.revenueGrowth ? (fd.revenueGrowth * 100).toFixed(1) + '%' : 'N/A'}. Summarise these fundamentals in 2 sentences. Use only these figures; no price target or recommendation. JSON only: {"summary":"..."}`;
             const result = await model.generateContent(prompt);
             const text = result.response.text();
             const parsed = JSON.parse(text.match(/\{[\s\S]*\}/)[0]);
             if (parsed.summary) analysis.summary = parsed.summary;
-        } catch { /* use rule-based summary */ }
+        } catch (e) { console.warn('Gemini summary skipped:', e.message); }
     }
 
     const result = { available: true, analysis };
-    cache.set(cacheKey, result, 3600); // 1 hour 
+    if (fv) cache.set(cacheKey, result, 3600); // 1 hour
     res.json(result);
 }));
 
 // ─── Deep Research (Rule-based + optional Gemini) ────────────
-function fmtB(n) { if (n == null || isNaN(n)) return 'N/A'; if (Math.abs(n) >= 1e12) return `$${(n / 1e12).toFixed(1)}T`; if (Math.abs(n) >= 1e9) return `$${(n / 1e9).toFixed(1)}B`; if (Math.abs(n) >= 1e6) return `$${(n / 1e6).toFixed(0)}M`; return `$${n.toLocaleString()}`; }
+function fmtB(n, sym = '$') {
+    if (typeof n !== 'number' || !Number.isFinite(n)) return 'N/A';
+    const a = Math.abs(n), sign = n < 0 ? '-' : '';
+    if (a >= 1e12) return `${sign}${sym}${(a / 1e12).toFixed(2)}T`;
+    if (a >= 1e9) return `${sign}${sym}${(a / 1e9).toFixed(1)}B`;
+    if (a >= 1e6) return `${sign}${sym}${(a / 1e6).toFixed(0)}M`;
+    return `${sign}${sym}${Math.round(a).toLocaleString('en-US')}`;
+}
 function fmtPct(n) { if (n == null || isNaN(n)) return 'N/A'; return `${(n * 100).toFixed(1)}%`; }
 function fin(v) { return typeof v === 'number' && Number.isFinite(v); }
 
-function generateDeepResearch(quote, fd, incomeAnnual, balanceSheet, cashflow, peersData) {
+const fmtMoneyShort = fmtB;
+
+function generateDeepResearch(quote, fd, incomeAnnual, balanceSheet, cashflow, peersData, statements = {}, fv = null) {
+    const fvr = fv?.result?.applicable ? fv.result : null;
+    const fvi = fv?.inputs || {};
+    const sym$ = currencySign(quote.currency);
+    const fmtB = (n) => fmtMoneyShort(n, sym$);
+    const money = (v) => (fin(v) ? `${sym$}${v.toFixed(2)}` : 'N/A');
     const name = quote.longName || quote.shortName || quote.symbol;
     const price = quote.price || 0;
     const mcap = quote.marketCap || 0;
@@ -531,10 +779,18 @@ function generateDeepResearch(quote, fd, incomeAnnual, balanceSheet, cashflow, p
     const revGrowth = fin(fd.revenueGrowth) ? fd.revenueGrowth : null;
     const roe = fin(fd.returnOnEquity) ? fd.returnOnEquity : null;
 
-    function analyzeMargin(val, label, highT, midT) {
-        if (val == null) return { current: 'N/A', fiveYearTrend: 'Stable', analysis: `${label} data not available.` };
+    // Multi-year direction from reported statements (±1 point counts as stable)
+    const marginTrend = (field) => {
+        const m = (statements.incomeStatement || []).map(r => (fin(r[field]) && r.totalRevenue > 0 ? r[field] / r.totalRevenue : null)).filter(fin);
+        if (m.length < 2) return 'N/A';
+        const d = m[0] - m[m.length - 1];
+        return d > 0.01 ? 'Expanding' : d < -0.01 ? 'Contracting' : 'Stable';
+    };
+
+    function analyzeMargin(val, label, highT, midT, field) {
+        if (val == null) return { current: 'N/A', fiveYearTrend: 'N/A', analysis: `${label} data not available.` };
         const pct = (val * 100).toFixed(1) + '%';
-        const trend = val > highT ? 'Expanding' : val > midT ? 'Stable' : 'Contracting';
+        const trend = marginTrend(field);
         let analysis;
         if (val > highT) { analysis = `${label} of ${pct} indicates strong pricing power and operational efficiency.`; addScore(8); }
         else if (val > midT) { analysis = `${label} of ${pct} is in line with industry standards.`; addScore(6); }
@@ -543,9 +799,9 @@ function generateDeepResearch(quote, fd, incomeAnnual, balanceSheet, cashflow, p
     }
 
     const profitability = {
-        grossMargin: analyzeMargin(gm, 'Gross margin', 0.5, 0.3),
-        operatingMargin: analyzeMargin(om, 'Operating margin', 0.25, 0.12),
-        netMargin: analyzeMargin(nm, 'Net margin', 0.2, 0.08),
+        grossMargin: analyzeMargin(gm, 'Gross margin', 0.5, 0.3, 'grossProfit'),
+        operatingMargin: analyzeMargin(om, 'Operating margin', 0.25, 0.12, 'operatingIncome'),
+        netMargin: analyzeMargin(nm, 'Net margin', 0.2, 0.08, 'netIncome'),
     };
 
     // Balance Sheet
@@ -572,18 +828,23 @@ function generateDeepResearch(quote, fd, incomeAnnual, balanceSheet, cashflow, p
     const fcf = fin(fd.freeCashflow) ? fd.freeCashflow : null;
     const fcfYield = fcf && mcap ? fcf / mcap : null;
     let fcfGrowthDesc = 'N/A';
-    if (cashflow.length >= 2 && cashflow[0].freeCashflow && cashflow[1].freeCashflow) {
+    if (fcf != null && cashflow.length >= 2 && cashflow[0].freeCashflow && cashflow[1].freeCashflow) {
         fcfGrowthDesc = fmtPct((cashflow[0].freeCashflow - cashflow[1].freeCashflow) / Math.abs(cashflow[1].freeCashflow));
     }
     if (fcfYield != null) { addScore(fcfYield > 0.05 ? 8 : fcfYield > 0.02 ? 6 : 4); }
 
-    let capParts = [];
-    if (quote.dividendRate > 0) capParts.push(`pays a dividend of $${quote.dividendRate.toFixed(2)}/share`);
-    if (fcf > 0) capParts.push('generates positive free cash flow supporting capital returns');
-    if (mcap > 100e9) capParts.push('likely engages in significant share buyback programs');
-    capParts.push('reinvests in R&D and strategic growth initiatives');
+    // Capital allocation from the latest reported cash flow statement
+    const lastCf = (statements.cashflowStatement || [])[0] || {};
+    const lastInc = (statements.incomeStatement || [])[0] || {};
+    const capParts = [];
+    if (fin(lastCf.shareRepurchase) && lastCf.shareRepurchase < 0) capParts.push(`repurchased ${fmtB(-lastCf.shareRepurchase)} of stock`);
+    if (fin(lastCf.dividendsPaid) && lastCf.dividendsPaid < 0) capParts.push(`paid ${fmtB(-lastCf.dividendsPaid)} in dividends`);
+    if (fin(lastCf.capitalExpenditure) && lastCf.capitalExpenditure < 0) capParts.push(`invested ${fmtB(-lastCf.capitalExpenditure)} in capital expenditure`);
+    if (fin(lastInc.rnd) && lastInc.rnd > 0) capParts.push(`spent ${fmtB(lastInc.rnd)} on R&D`);
+    const fyLabel = lastCf.endDate ? `In fiscal ${new Date(lastCf.endDate).getFullYear()}` : 'In the latest fiscal year';
+    const capitalAllocation = capParts.length ? `${fyLabel} the company ${capParts.join(', ')}.` : 'Capital allocation data not reported.';
 
-    const freeCashFlow = { fcf: fmtB(fcf), fcfYield: fcfYield != null ? fmtPct(fcfYield) : 'N/A', fcfGrowth: fcfGrowthDesc, capitalAllocation: `The company ${capParts.join(', ')}.` };
+    const freeCashFlow = { fcf: fmtB(fcf), fcfYield: fcfYield != null ? fmtPct(fcfYield) : 'N/A', fcfGrowth: fcfGrowthDesc, capitalAllocation };
 
     // Competitive Advantages
     const ppScore = gm != null ? (gm > 0.6 ? 9 : gm > 0.4 ? 7 : gm > 0.25 ? 5 : 3) : 5;
@@ -616,52 +877,63 @@ function generateDeepResearch(quote, fd, incomeAnnual, balanceSheet, cashflow, p
     const managementQuality = { capitalAllocationScore: String(mgmtScore), assessment: `Management ${mgmtScore >= 7 ? 'demonstrates strong' : mgmtScore >= 5 ? 'shows adequate' : 'needs to improve'} capital allocation. ${roe != null ? `ROE of ${fmtPct(roe)} ${roe > 0.15 ? 'exceeds' : 'falls below'} the 15% benchmark.` : ''} ${mcap > 100e9 ? 'Large-cap status suggests institutional-quality governance.' : 'Company size warrants governance monitoring.'}`, keyStrengths: mgmtStr.length > 0 ? mgmtStr.slice(0, 3) : ['Insufficient data'], concerns: mgmtCon.length > 0 ? mgmtCon.slice(0, 2) : ['No major concerns identified'] };
 
     // Valuation
+    // Current multiples vs. live peer medians and interquartile ranges
     const pe = fin(quote.trailingPE) ? quote.trailingPE : null;
-    const ps = fin(quote.priceToSalesTrailing12Months) ? quote.priceToSalesTrailing12Months : null;
-    const evEbitda = fin(quote.enterpriseToEbitda) ? quote.enterpriseToEbitda : null;
-    const peerPEs = peers.filter(p => fin(p.trailingPE)).map(p => p.trailingPE);
-    const avgPeerPE = peerPEs.length > 0 ? peerPEs.reduce((a, b) => a + b, 0) / peerPEs.length : null;
-
-    function vm(n, cur, secAvg, typAvg) {
-        const c = cur != null ? cur.toFixed(1) + 'x' : 'N/A';
-        const s = secAvg != null ? secAvg.toFixed(1) + 'x' : 'N/A';
-        const a = typAvg != null ? typAvg.toFixed(1) + 'x' : 'N/A';
-        let v = 'Fair';
-        if (cur != null && typAvg != null) { if (cur < typAvg * 0.8) v = 'Cheap'; else if (cur > typAvg * 1.2) v = 'Expensive'; }
-        return { name: n, current: c, fiveYearAvg: a, sectorAvg: s, verdict: v };
-    }
-
-    const valMetrics = [vm('P/E', pe, avgPeerPE, pe ? pe * 0.9 : 20), vm('P/S', ps, null, ps ? ps * 0.85 : 3), vm('EV/EBITDA', evEbitda, null, evEbitda ? evEbitda * 0.9 : 15)];
+    const pm = fvi.peerMultiples || {};
+    const ev = fin(fvi.marketCap) ? fvi.marketCap + (fvi.totalDebt || 0) - (fvi.totalCash || 0) : null;
+    const ratio = (n, d) => (fin(n) && fin(d) && d > 0 ? n / d : null);
+    const fx = (v) => (fin(v) ? `${v.toFixed(1)}x` : 'N/A');
+    const valRows = [
+        ['Forward P/E', 'forwardPE', ratio(price, fvi.epsForward)],
+        ['EV/EBITDA', 'evEbitda', ratio(ev, fvi.ebitda)],
+        ['EV/Sales', 'evRevenue', ratio(ev, fvi.revenue)],
+        ['P/B', 'priceToBook', ratio(price, fvi.bvps)],
+    ];
+    const valMetrics = valRows.map(([label, key, cur]) => {
+        const peer = pm[key];
+        let v = 'N/A';
+        if (fin(cur) && peer) v = cur < peer.p25 ? 'Cheap' : cur > peer.p75 ? 'Expensive' : 'Fair';
+        return { name: label, current: fx(cur), peerMedian: fx(peer?.median), peerRange: peer ? `${fx(peer.p25)}–${fx(peer.p75)}` : 'N/A', verdict: v };
+    }).filter(m => m.current !== 'N/A' || m.peerMedian !== 'N/A');
     const cheapCnt = valMetrics.filter(m => m.verdict === 'Cheap').length;
     const expCnt = valMetrics.filter(m => m.verdict === 'Expensive').length;
-    let valA; if (cheapCnt >= 2) { valA = `${name} appears undervalued across multiple metrics.`; addScore(8); } else if (expCnt >= 2) { valA = `${name} trades at a premium to historical averages.`; addScore(4); } else { valA = `${name} is trading near fair value.`; addScore(6); }
+    const peerNote = pm.peers?.length ? ` Peer set: ${pm.peers.join(', ')}.` : '';
+    let valA;
+    if (cheapCnt >= 2) { valA = `${name} trades below the peer interquartile range on ${cheapCnt} of ${valMetrics.length} multiples.${peerNote}`; addScore(8); }
+    else if (expCnt >= 2) { valA = `${name} trades above the peer interquartile range on ${expCnt} of ${valMetrics.length} multiples.${peerNote}`; addScore(4); }
+    else { valA = `${name} trades within the peer range on most multiples.${peerNote}`; addScore(6); }
 
     // Business Model
     const overview = `${name} operates in the ${industry} space within the ${sector} sector, generating approximately ${fmtB(fd.totalRevenue)} in annual revenue${quote.fullTimeEmployees ? ` with ~${quote.fullTimeEmployees.toLocaleString()} employees` : ''}.\n\n${gm != null && gm > 0.5 ? 'The business model benefits from high gross margins, suggesting a differentiated product or service with significant value-add.' : gm != null ? 'The company operates a competitive business requiring ongoing investment to maintain position.' : ''} ${om != null && om > 0.2 ? 'Strong operating leverage converts a meaningful portion of revenue into operating profit.' : ''}\n\n${revGrowth != null ? (revGrowth > 0.1 ? `Revenue growing at ${fmtPct(revGrowth)} indicates the company is in a growth phase, benefiting from secular tailwinds.` : revGrowth > 0 ? `Revenue growth of ${fmtPct(revGrowth)} indicates a mature business with steady demand.` : `Revenue contraction of ${fmtPct(revGrowth)} signals potential headwinds.`) : ''}`;
 
     const keyInsight = mcap > 500e9 ? `${name}'s massive ${fmtB(mcap)} market cap creates scale advantages but sets a high bar for future growth.` : revGrowth != null && revGrowth > 0.15 ? `${fmtPct(revGrowth)} revenue growth with ${gm != null ? fmtPct(gm) + ' margins' : 'solid profitability'} signals a growth-with-profitability sweet spot.` : `${name} presents ${moatScore >= 7 ? 'a durable competitive position' : 'a business requiring continued execution'} with ${bsGrade <= 'B' ? 'solid' : 'manageable'} fundamentals.`;
 
-    const revenueStreams = [
-        { segment: 'Core Operations', contribution: '~70-80%', growth: revGrowth != null ? fmtPct(revGrowth) : 'N/A', outlook: `Primary revenue driver in ${industry}.` },
-        { segment: 'Secondary Lines', contribution: '~15-20%', growth: 'Varies', outlook: 'Supporting streams providing diversification.' },
-        { segment: 'Other/Emerging', contribution: '~5-10%', growth: 'High potential', outlook: 'Emerging streams that could expand addressable market.' },
-    ];
+    // Reported revenue by fiscal year (segment splits are not available from the data source)
+    const incomeRows = (statements.incomeStatement || []).slice(0, 4);
+    const revenueStreams = incomeRows.map((row, i) => {
+        const prev = incomeRows[i + 1];
+        const growth = fin(row.totalRevenue) && fin(prev?.totalRevenue) && prev.totalRevenue > 0 ? row.totalRevenue / prev.totalRevenue - 1 : null;
+        const gmY = fin(row.grossProfit) && row.totalRevenue > 0 ? row.grossProfit / row.totalRevenue : null;
+        const omY = fin(row.operatingIncome) && row.totalRevenue > 0 ? row.operatingIncome / row.totalRevenue : null;
+        const parts = [gmY != null ? `Gross margin ${fmtPct(gmY)}` : null, omY != null ? `operating margin ${fmtPct(omY)}` : null, fin(row.netIncome) ? `net income ${fmtB(row.netIncome)}` : null].filter(Boolean);
+        return { segment: row.endDate ? `FY${new Date(row.endDate).getFullYear()}` : `Year ${i + 1}`, contribution: fmtB(row.totalRevenue), growth: growth != null ? `${growth >= 0 ? '+' : ''}${fmtPct(growth)}` : 'N/A', outlook: parts.join(', ') || 'Margin data not reported.' };
+    });
 
     // Rating & Target
     const avgScore = scoreCount > 0 ? totalScore / scoreCount : 5;
-    let rating, conviction, riskLevel;
-    if (avgScore >= 8) { rating = 'Strong Buy'; conviction = 'High'; }
-    else if (avgScore >= 6.5) { rating = 'Buy'; conviction = 'Medium'; }
-    else if (avgScore >= 5) { rating = 'Hold'; conviction = 'Medium'; }
-    else if (avgScore >= 3.5) { rating = 'Sell'; conviction = 'Medium'; }
-    else { rating = 'Strong Sell'; conviction = 'High'; }
-    riskLevel = (quote.beta || 1) > 1.5 ? 'High' : (quote.beta || 1) > 1 ? 'Moderate' : 'Low';
+    const rated = ratingFromFairValue(fv);
+    const rating = rated.rating;
+    const conviction = rated.confidenceLevel === 'High' && avgScore >= 6.5 ? 'High' : !rated.confidenceLevel || rated.confidenceLevel === 'Low' ? 'Low' : 'Medium';
+    let riskLevel;
+    riskLevel = !fin(quote.beta) ? 'N/A' : quote.beta > 1.5 ? 'High' : quote.beta > 1 ? 'Moderate' : 'Low';
     if (de != null && de > 150) riskLevel = 'High';
 
-    const targetPrice = Math.round(price * (revGrowth != null ? 1 + revGrowth * 0.6 : 1) * (avgScore / 6));
-    const upside = price > 0 ? ((targetPrice - price) / price * 100) : 0;
+    // Price target = blended fair value (base case) from the valuation engine. The quality
+    // score above feeds conviction only; it no longer manufactures a target price.
+    const targetPrice = rated.targetPrice;
+    const upside = rated.upside != null ? rated.upside * 100 : null;
 
-    const ratingBox = { rating, targetPrice, currentPrice: Math.round(price * 100) / 100, upside: `${upside >= 0 ? '+' : ''}${upside.toFixed(1)}%`, conviction, riskLevel, timeHorizon: '12 months' };
+    const ratingBox = { rating, targetPrice, currentPrice: Math.round(price * 100) / 100, upside: upside != null ? `${upside >= 0 ? '+' : ''}${upside.toFixed(1)}%` : null, upsideValue: upside, conviction, riskLevel, timeHorizon: '12 months', basis: fvr ? `Blended fair value from ${fvr.confidence?.methodCount ?? 0} methods` : 'Fair value unavailable' };
 
     // Bull & Bear
     const bullCats = [], bearRisks = [];
@@ -677,10 +949,11 @@ function generateDeepResearch(quote, fd, incomeAnnual, balanceSheet, cashflow, p
     if ((quote.beta || 1) > 1.3) bearRisks.push(`Elevated beta of ${(quote.beta || 1).toFixed(2)} amplifies downside`);
     if (bearRisks.length < 3) bearRisks.push('Macro headwinds or industry disruption could pressure fundamentals');
 
-    const bullTarget = Math.round(price * 1.25 * (avgScore / 6));
-    const bearTarget = Math.round(price * 0.8 * (Math.min(avgScore, 7) / 7));
+    const bullTarget = fvr && fin(fvr.blended?.bull) ? Math.round(fvr.blended.bull * 100) / 100 : null;
+    const bearTarget = fvr && fin(fvr.blended?.bear) ? Math.round(fvr.blended.bear * 100) / 100 : null;
 
-    const verdict = `Our analysis rates ${name} (${quote.symbol}) as "${rating}" with ${conviction.toLowerCase()} conviction and a 12-month target of $${targetPrice} (${ratingBox.upside} ${upside >= 0 ? 'upside' : 'downside'}). ${avgScore >= 6.5 ? `The company demonstrates ${avgScore >= 8 ? 'exceptional' : 'solid'} fundamentals across profitability, balance sheet health, and competitive positioning.` : 'A balanced risk-reward profile limits conviction.'} ${gm != null && gm > 0.4 ? `High margins of ${fmtPct(gm)} provide downside protection. ` : ''}${roe != null && roe > 0.15 ? `ROE of ${fmtPct(roe)} demonstrates effective capital stewardship. ` : ''}${fcf > 0 ? `Free cash flow of ${fmtB(fcf)} supports sustained capital returns. ` : ''}We recommend investors ${rating.includes('Buy') ? 'consider building positions' : rating === 'Hold' ? 'maintain existing positions' : 'exercise caution'} given the ${riskLevel.toLowerCase()} risk profile.`;
+    const targetText = targetPrice != null ? `a fair value estimate of ${money(targetPrice)} (${ratingBox.upside} ${upside >= 0 ? 'upside' : 'downside'}; bear ${money(bearTarget)}, bull ${money(bullTarget)})` : 'no fair value estimate (insufficient data)';
+    const verdict = `The model rates ${name} (${quote.symbol}) "${rating}" with ${conviction.toLowerCase()} conviction and ${targetText}. ${avgScore >= 6.5 ? `The company demonstrates ${avgScore >= 8 ? 'exceptional' : 'solid'} fundamentals across profitability, balance sheet health, and competitive positioning.` : 'A balanced risk-reward profile limits conviction.'} ${gm != null && gm > 0.4 ? `High margins of ${fmtPct(gm)} provide downside protection. ` : ''}${roe != null && roe > 0.15 ? `ROE of ${fmtPct(roe)} demonstrates effective capital stewardship. ` : ''}${fcf > 0 ? `Free cash flow of ${fmtB(fcf)} supports sustained capital returns. ` : ''}Risk profile: ${riskLevel.toLowerCase()}. This is a model-generated view from public data, not investment advice.`;
 
     return {
         ratingBox,
@@ -704,11 +977,19 @@ app.get('/api/deep-research/:ticker', handleAsync(async (req, res) => {
     if (cache.has(cacheKey)) return res.json(cache.get(cacheKey));
 
     const modules = ['financialData', 'assetProfile'];
-    const [quoteRaw, data, statements] = await Promise.all([
-        yahooFinance.quote(ticker).catch(() => ({})),
+    const [quoteRaw, data, rawStatements, fv] = await Promise.all([
+        yahooFinance.quote(ticker),
         yahooFinance.quoteSummary(ticker, { modules }).catch(() => ({})),
-        getStatements(ticker, { quarterly: false })
+        getStatements(ticker, { quarterly: false }),
+        getFairValue(ticker).catch(() => null),
     ]);
+    if (!quoteRaw?.symbol) throw new Error(`No quote found for ${ticker}`);
+    const fx = fv?.inputs?.fxRate;
+    const statements = {
+        incomeStatement: rawStatements.incomeStatement.map(r => convertMoney(r, fx, INCOME_MONEY)),
+        cashflowStatement: rawStatements.cashflowStatement.map(r => convertMoney(r, fx, CF_MONEY)),
+        balanceSheet: rawStatements.balanceSheet,
+    };
 
     const quote = {
         symbol: quoteRaw.symbol || ticker,
@@ -719,14 +1000,15 @@ app.get('/api/deep-research/:ticker', handleAsync(async (req, res) => {
         sector: data.assetProfile?.sector || '',
         industry: data.assetProfile?.industry || '',
         fullTimeEmployees: data.assetProfile?.fullTimeEmployees,
-        dividendRate: quoteRaw.trailingAnnualDividendRate,
-        beta: quoteRaw.beta,
+        currency: quoteRaw.currency || 'USD',
+        dividendRate: fv?.inputs?.dividendPerShare,
+        beta: fv?.inputs?.beta,
         trailingPE: quoteRaw.trailingPE,
         forwardPE: quoteRaw.forwardPE,
         priceToSalesTrailing12Months: quoteRaw.priceToSalesTrailing12Months
     };
 
-    const fd = data.financialData || {};
+    const fd = convertMoney(data.financialData || {}, fx, FD_MONEY);
 
     // Convert old YF objects to what our generator understands
     const incomeAnnual = statements.incomeStatement.map(i => ({ netIncome: i.netIncome }));
@@ -736,15 +1018,15 @@ app.get('/api/deep-research/:ticker', handleAsync(async (req, res) => {
     // We don't have peer data natively without making 5 more sequential requests here, so we'll mock peers for the report
     const peersData = { peers: [] };
 
-    let report = generateDeepResearch(quote, fd, incomeAnnual, balanceSheet, cashflow, peersData);
+    let report = generateDeepResearch(quote, fd, incomeAnnual, balanceSheet, cashflow, peersData, statements, fv);
 
     // Optionally enhance with Gemini
     const apiKey = process.env.GEMINI_API_KEY;
     if (apiKey && apiKey !== 'your_api_key_here') {
         try {
             const { GoogleGenerativeAI } = await import('@google/generative-ai');
-            const model = new GoogleGenerativeAI(apiKey).getGenerativeModel({ model: 'gemini-2.0-flash' });
-            const prompt = `Enhance this stock research report for ${quote.longName || ticker} with richer analysis. Base report: ${JSON.stringify(report)}. Return same JSON structure with improved prose for businessModel.overview, businessModel.keyInsight, verdict, bullCase.thesis, bearCase.thesis. Keep all numbers/scores. Return only valid JSON.`;
+            const model = new GoogleGenerativeAI(apiKey).getGenerativeModel({ model: GEMINI_MODEL });
+            const prompt = `Enhance this stock research report for ${quote.longName || ticker} with richer analysis. Base report: ${JSON.stringify(report)}. Return same JSON structure with improved prose for businessModel.overview, businessModel.keyInsight, verdict, bullCase.thesis, bearCase.thesis. Use only numbers that already appear in the base report; do not introduce new figures, price targets or recommendations. Return only valid JSON.`;
             const result = await model.generateContent(prompt);
             const text = result.response.text();
             const enh = JSON.parse(text.match(/\{[\s\S]*\}/)[0]);
@@ -762,7 +1044,32 @@ app.get('/api/deep-research/:ticker', handleAsync(async (req, res) => {
 }));
 
 
-function generateAnalysis(quote, fd) {
+// One rating rule for every section, driven by the valuation engine
+function ratingFromFairValue(fv) {
+    const r = fv?.result;
+    if (!r?.applicable || !fin(r.upside)) return { rating: 'Not Rated', confidenceLevel: null, targetPrice: null, upside: null };
+    const u = r.upside;
+    const rating = u >= 0.25 ? 'Strong Buy' : u >= 0.1 ? 'Buy' : u > -0.1 ? 'Hold' : u > -0.25 ? 'Sell' : 'Strong Sell';
+    return { rating, confidenceLevel: r.confidence?.level ?? null, targetPrice: Math.round(r.blended.base * 100) / 100, upside: u };
+}
+
+function currencySign(code) {
+    try { return new Intl.NumberFormat('en-US', { style: 'currency', currency: code || 'USD', currencyDisplay: 'narrowSymbol' }).formatToParts(0).find(p => p.type === 'currency').value; } catch { return '$'; }
+}
+
+// Convert money fields from the reporting currency to the trading currency
+function convertMoney(obj, fx, keys) {
+    if (!obj || !fx || fx === 1) return obj;
+    const out = { ...obj };
+    for (const k of keys) if (typeof out[k] === 'number') out[k] *= fx;
+    return out;
+}
+const FD_MONEY = ['totalRevenue', 'grossProfits', 'ebitda', 'freeCashflow', 'operatingCashflow', 'totalCash', 'totalDebt'];
+const INCOME_MONEY = ['totalRevenue', 'grossProfit', 'operatingIncome', 'netIncome', 'ebitda', 'rnd', 'sga'];
+const CF_MONEY = ['operatingCashFlow', 'freeCashFlow', 'capitalExpenditure', 'shareRepurchase', 'dividendsPaid'];
+
+function generateAnalysis(quote, fd, fv = null) {
+    const sym$ = currencySign(quote.currency);
     const bullCase = [];
     const bearCase = [];
     const risks = [];
@@ -806,7 +1113,7 @@ function generateAnalysis(quote, fd) {
 
     // Free cash flow
     if (fd.freeCashflow != null) {
-        if (fd.freeCashflow > 5e9) { bullCase.push(`Massive free cash flow of $${(fd.freeCashflow / 1e9).toFixed(1)}B provides flexibility for buybacks, dividends, or acquisitions`); catalysts.push('Strong cash generation supports shareholder returns'); scoreSum += 9; }
+        if (fd.freeCashflow > 5e9) { bullCase.push(`Massive free cash flow of ${fmtB(fd.freeCashflow, sym$)} provides flexibility for buybacks, dividends, or acquisitions`); catalysts.push('Strong cash generation supports shareholder returns'); scoreSum += 9; }
         else if (fd.freeCashflow > 0) { scoreSum += 6; }
         else { bearCase.push('Negative free cash flow — burning cash'); risks.push('Cash burn may require dilutive financing'); scoreSum += 2; }
         scoreCount++;
@@ -814,9 +1121,9 @@ function generateAnalysis(quote, fd) {
 
     // Debt
     if (fd.debtToEquity != null) {
-        if (fd.debtToEquity > 150) { bearCase.push(`High leverage with debt-to-equity of ${fd.debtToEquity.toFixed(0)}`); risks.push('Elevated debt increases interest rate sensitivity and financial risk'); scoreSum += 3; }
+        if (fd.debtToEquity > 150) { bearCase.push(`High leverage with debt-to-equity of ${fd.debtToEquity.toFixed(0)}%`); risks.push('Elevated debt increases interest rate sensitivity and financial risk'); scoreSum += 3; }
         else if (fd.debtToEquity > 80) { risks.push('Moderate debt levels may limit financial flexibility'); scoreSum += 5; }
-        else if (fd.debtToEquity < 30) { bullCase.push(`Conservative balance sheet with low debt (D/E: ${fd.debtToEquity.toFixed(0)})`); scoreSum += 8; }
+        else if (fd.debtToEquity < 30) { bullCase.push(`Conservative balance sheet with low debt (D/E: ${fd.debtToEquity.toFixed(0)}%)`); scoreSum += 8; }
         else { scoreSum += 6; }
         scoreCount++;
     }
@@ -832,7 +1139,7 @@ function generateAnalysis(quote, fd) {
 
     // Dividend
     if (quote.dividendRate && quote.dividendRate > 0) {
-        catalysts.push(`Dividend payment of $${quote.dividendRate.toFixed(2)}/share provides income support`);
+        catalysts.push(`Dividend payment of ${sym$}${quote.dividendRate.toFixed(2)}/share provides income support`);
     }
 
     // Market cap context
@@ -847,30 +1154,19 @@ function generateAnalysis(quote, fd) {
         catalysts.push('Forward P/E suggests accelerating earnings growth ahead');
     }
 
-    // Determine rating
-    const avgScore = scoreCount > 0 ? scoreSum / scoreCount : 5;
-    let rating, confidenceLevel;
-    if (avgScore >= 8) { rating = 'Strong Buy'; confidenceLevel = 'High'; }
-    else if (avgScore >= 6.5) { rating = 'Buy'; confidenceLevel = 'Medium'; }
-    else if (avgScore >= 5) { rating = 'Hold'; confidenceLevel = 'Medium'; }
-    else if (avgScore >= 3.5) { rating = 'Sell'; confidenceLevel = 'Medium'; }
-    else { rating = 'Strong Sell'; confidenceLevel = 'High'; }
-
-    // Target price
-    let targetPrice = null;
-    if (quote.price && quote.trailingPE) {
-        const growthAdj = fd.revenueGrowth != null ? (1 + fd.revenueGrowth * 0.5) : 1;
-        targetPrice = Math.round(quote.price * growthAdj * (avgScore / 6));
-    }
+    // Rating and target come from the valuation engine, the same source as the Fair Value tab
+    const { rating, confidenceLevel, targetPrice, upside } = ratingFromFairValue(fv);
 
     // Summary
     const name = quote.longName || quote.shortName || quote.symbol;
     const summaryParts = [];
-    summaryParts.push(`${name} (${quote.symbol}) is currently trading at $${quote.price?.toFixed(2)}`);
-    if (quote.marketCap) summaryParts[0] += ` with a market cap of $${(quote.marketCap / 1e9).toFixed(0)}B.`;
-    if (bullCase.length > 0) summaryParts.push(`Key strengths include ${bullCase[0].toLowerCase()}.`);
-    if (bearCase.length > 0) summaryParts.push(`However, investors should note ${bearCase[0].toLowerCase()}.`);
-    summaryParts.push(`Our quantitative model rates the stock as "${rating}" based on ${scoreCount} fundamental factors.`);
+    summaryParts.push(`${name} (${quote.symbol}) trades at ${fin(quote.price) ? sym$ + quote.price.toFixed(2) : 'an unavailable price'}${quote.marketCap ? ` with a market cap of ${fmtB(quote.marketCap, sym$)}` : ''}.`);
+    const lower = (t) => t[0].toLowerCase() + t.slice(1);
+    if (bullCase.length > 0) summaryParts.push(`Main strength: ${lower(bullCase[0])}.`);
+    if (bearCase.length > 0) summaryParts.push(`Main concern: ${lower(bearCase[0])}.`);
+    summaryParts.push(targetPrice != null
+        ? `The valuation model's base case is ${sym$}${targetPrice.toFixed(2)} (${upside >= 0 ? '+' : ''}${(upside * 100).toFixed(1)}% vs. price), which maps to "${rating}".`
+        : 'No model rating: fair value could not be estimated for this security.');
 
     return {
         summary: summaryParts.join(' '),
@@ -881,7 +1177,7 @@ function generateAnalysis(quote, fd) {
         rating,
         confidenceLevel,
         targetPrice,
-        timeHorizon: '12 months',
+        currency: quote.currency || 'USD',
     };
 }
 
@@ -889,8 +1185,11 @@ function generateAnalysis(quote, fd) {
 
 // ─── Screener (cached) ───────────────────────────────────────
 app.get('/api/screener', handleAsync(async (req, res) => {
-    const cacheKey = 'screener_data';
-    if (cache.has(cacheKey)) return res.json(cache.get(cacheKey));
+    if (cache.has('screener_data')) return res.json(cache.get('screener_data'));
+    res.json(await once('screener_data', buildScreener));
+}));
+
+async function buildScreener() {
 
     const SECTOR_STOCKS_UNIVERSE = {
         "Technology": ["AAPL", "MSFT", "GOOGL", "META", "NVDA", "AMZN", "CRM", "ADBE", "ORCL", "INTC", "CSCO", "IBM", "TXN", "QCOM", "AMD"],
@@ -912,15 +1211,7 @@ app.get('/api/screener', handleAsync(async (req, res) => {
         "Penny Stocks": ["MVIS", "SENS", "CTRM", "SNDL", "GTE", "BNGO", "NCTY", "TNXP", "SOS", "IZEA", "OGEN"]
     };
 
-    // Random selection function
-    const getRandom = (arr, n) => {
-        const shuffled = [...arr].sort(() => 0.5 - Math.random());
-        return shuffled.slice(0, n);
-    };
-
-    const CATEGORIES_TO_FETCH = {};
-    for (const [cat, pool] of Object.entries(NEW_SECTORS)) CATEGORIES_TO_FETCH[cat] = getRandom(pool, Math.min(12, pool.length));
-    for (const [sec, pool] of Object.entries(SECTOR_STOCKS_UNIVERSE)) CATEGORIES_TO_FETCH[sec] = getRandom(pool, Math.min(12, pool.length));
+    const CATEGORIES_TO_FETCH = { ...NEW_SECTORS, ...SECTOR_STOCKS_UNIVERSE };
 
     const allSymbols = new Set();
     Object.values(CATEGORIES_TO_FETCH).forEach(syms => syms.forEach(s => allSymbols.add(s)));
@@ -930,12 +1221,14 @@ app.get('/api/screener', handleAsync(async (req, res) => {
     // gets the server rate-limited by Yahoo.
     const SCREENER_CONCURRENCY = 8;
     const symbolQueue = Array.from(allSymbols);
+    const batches = [];
+    for (let i = 0; i < symbolQueue.length; i += 50) batches.push(symbolQueue.slice(i, i + 50));
+    const batched = await mapPool(batches, 2, (b) => yahooFinance.quote(b, { return: 'array' }));
+    const quoteBySymbol = new Map(batched.filter(Boolean).flat().map(q => [q.symbol, q]));
     const fetchOne = async (sym) => {
         try {
-            const [q, data] = await Promise.all([
-                yahooFinance.quote(sym).catch(() => null),
-                yahooFinance.quoteSummary(sym, { modules: ['financialData', 'defaultKeyStatistics'] }).catch(() => ({}))
-            ]);
+            const q = quoteBySymbol.get(sym);
+            const data = q?.quoteType === 'EQUITY' ? await yahooFinance.quoteSummary(sym, { modules: ['financialData'] }).catch(() => ({})) : {};
 
             if (!q || !q.regularMarketPrice || !q.fiftyTwoWeekHigh || !q.fiftyTwoWeekLow) return;
 
@@ -1000,24 +1293,26 @@ app.get('/api/screener', handleAsync(async (req, res) => {
                 if ((s.profitMargins || 0) > 0.15) { score += 1; reasons.push(">15% Profit Margins"); }
                 if ((s.returnOnEquity || 0) > 0.15) { score += 1; reasons.push(">15% ROE"); }
                 s._topPickScore = score;
-                s.topPickReason = reasons.length ? reasons.join(" • ") : "Solid Fundamentals";
+                s.topPickReason = reasons.join(" • ");
             }
 
-            const topPicks = [...stocks].sort((a, b) => b._topPickScore - a._topPickScore).slice(0, 8);
+            const topPicks = stocks.filter(x => x._topPickScore > 0).sort((a, b) => b._topPickScore - a._topPickScore).slice(0, 8);
             sectors[categoryName] = { nearHigh, nearLow, topPicks, stockCount: stocks.length };
         }
     }
 
-    const output = { sectors };
-    cache.set(cacheKey, output, 300); // 5 min cache
-    res.json(output);
-}));
+    if (!Object.keys(sectors).length) throw new Error('Screener returned no data');
+    const output = { sectors, updatedAt: new Date().toISOString() };
+    cache.set('screener_data', output, 900); // 15 minutes
+    return output;
+}
 
 // ─── Search ──────────────────────────────────────────────────
 app.get('/api/search/:query', handleAsync(async (req, res) => {
-    const query = req.params.query;
+    const query = String(req.params.query).trim().slice(0, 60);
+    if (!query) return res.json([]);
     try {
-        const results = await yahooFinance.search(query);
+        const results = await yahooFinance.search(query, {}, { validateResult: false });
         const quotes = (results.quotes || [])
             .filter(q => q.quoteType === 'EQUITY' || q.quoteType === 'ETF')
             .slice(0, 8)
@@ -1032,6 +1327,8 @@ app.get('/api/search/:query', handleAsync(async (req, res) => {
         res.json([]);
     }
 }));
+
+app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 
 // Serve React app in production
 if (process.env.NODE_ENV === 'production') {

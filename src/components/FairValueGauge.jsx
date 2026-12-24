@@ -1,104 +1,65 @@
-export default function FairValueGauge({ currentPrice, fairValue }) {
-    // fairValue comes from /api/fair-value and has: fairValueRange, verdict, marginOfSafety, methods
-    const fvr = fairValue?.fairValueRange;
+import { fmtMoney, fmtPct, isNum } from '../utils/format';
 
-    if (!fvr || !fvr.low || !fvr.high) {
+const TONE_COLOR = {
+    'strong-positive': 'var(--green)',
+    positive: '#4ade80',
+    neutral: 'var(--yellow)',
+    negative: '#f87171',
+    'strong-negative': 'var(--red)',
+};
+
+// Compact fair value summary for the Overview tab: bear–bull range, base marker, price pointer.
+export default function FairValueGauge({ fairValue, onOpenDetails }) {
+    const r = fairValue?.result;
+
+    if (!r?.applicable || !isNum(r.blended?.base)) {
         return (
             <div className="gauge-container">
-                <p className="gauge-unavailable">Insufficient data for fair value calculation</p>
+                <h3>Fair Value</h3>
+                <p className="gauge-unavailable">{r?.reason || 'Insufficient data for a fair value estimate.'}</p>
             </div>
         );
     }
 
-    const { low, mid, high, methodCount } = fvr;
-    const verdict = fairValue.verdict;
-
-    // Calculate position on the gauge (0 to 100)
-    const rangeMin = low * 0.5;
-    const rangeMax = high * 1.5;
-    const range = rangeMax - rangeMin;
-    const pricePosition = Math.max(0, Math.min(100, ((currentPrice - rangeMin) / range) * 100));
-    const lowPosition = ((low - rangeMin) / range) * 100;
-    const midPosition = ((mid - rangeMin) / range) * 100;
-    const highPosition = ((high - rangeMin) / range) * 100;
-
-    const marginOfSafety = ((mid - currentPrice) / mid * 100);
-    const isUndervalued = marginOfSafety > 10;
-    const isOvervalued = marginOfSafety < -10;
+    const { bear, base, bull } = r.blended;
+    const price = r.price;
+    const cur = r.currency;
+    const lo = Math.min(bear, price) * 0.9;
+    const hi = Math.max(bull, price) * 1.1;
+    const pos = (v) => `${Math.max(0, Math.min(100, ((v - lo) / (hi - lo)) * 100))}%`;
 
     return (
         <div className="gauge-container">
             <div className="gauge-header">
-                <h3>Fair Value Analysis</h3>
-                {verdict && (
-                    <span className="gauge-verdict" style={{ color: verdict.color }}>
-                        {verdict.icon} {verdict.label}
-                    </span>
-                )}
+                <h3>Fair Value</h3>
+                {r.verdict && <span className="gauge-verdict" style={{ color: TONE_COLOR[r.verdict.tone] }}>{r.verdict.label}</span>}
             </div>
 
-            <div className="gauge-visual">
-                <div className="gauge-bar">
-                    {/* Colored zones */}
-                    <div
-                        className="gauge-zone gauge-zone-undervalued"
-                        style={{ left: '0%', width: `${lowPosition}%` }}
-                    />
-                    <div
-                        className="gauge-zone gauge-zone-fair"
-                        style={{ left: `${lowPosition}%`, width: `${highPosition - lowPosition}%` }}
-                    />
-                    <div
-                        className="gauge-zone gauge-zone-overvalued"
-                        style={{ left: `${highPosition}%`, width: `${100 - highPosition}%` }}
-                    />
-
-                    {/* Fair value markers */}
-                    <div className="gauge-marker gauge-marker-low" style={{ left: `${lowPosition}%` }}>
-                        <div className="marker-line" />
-                        <span className="marker-label">${low.toFixed(0)}</span>
-                    </div>
-                    <div className="gauge-marker gauge-marker-mid" style={{ left: `${midPosition}%` }}>
-                        <div className="marker-line marker-line-mid" />
-                        <span className="marker-label">Fair: ${mid.toFixed(0)}</span>
-                    </div>
-                    <div className="gauge-marker gauge-marker-high" style={{ left: `${highPosition}%` }}>
-                        <div className="marker-line" />
-                        <span className="marker-label">${high.toFixed(0)}</span>
-                    </div>
-
-                    {/* Current price pointer */}
-                    <div className="gauge-pointer" style={{ left: `${pricePosition}%` }}>
-                        <div className="pointer-arrow" />
-                        <span className="pointer-label">${currentPrice?.toFixed(2)}</span>
-                    </div>
-                </div>
-
-                <div className="gauge-labels">
-                    <span className="gauge-label-text undervalued-text">Undervalued</span>
-                    <span className="gauge-label-text fair-text">Fair Value</span>
-                    <span className="gauge-label-text overvalued-text">Overvalued</span>
-                </div>
+            <div className="fvg-track">
+                <div className="fvg-range" style={{ left: pos(bear), width: `calc(${pos(bull)} - ${pos(bear)})` }} />
+                <div className="fvg-base" style={{ left: pos(base) }}><span>Base {fmtMoney(base, cur, 0)}</span></div>
+                <div className="fvg-price" style={{ left: pos(price) }}><span>Price {fmtMoney(price, cur)}</span></div>
+            </div>
+            <div className="fvg-ends">
+                <span>Bear {fmtMoney(bear, cur, 0)}</span>
+                <span>Bull {fmtMoney(bull, cur, 0)}</span>
             </div>
 
             <div className="gauge-stats">
                 <div className="gauge-stat">
-                    <span className="stat-label">Margin of Safety</span>
-                    <span className={`stat-value ${isUndervalued ? 'positive' : isOvervalued ? 'negative' : 'neutral'}`}>
-                        {marginOfSafety > 0 ? '+' : ''}{marginOfSafety.toFixed(1)}%
-                    </span>
+                    <span className="stat-label">Upside / downside</span>
+                    <span className={`stat-value ${r.upside >= 0 ? 'positive' : 'negative'}`}>{fmtPct(r.upside, 1, { sign: true })}</span>
                 </div>
                 <div className="gauge-stat">
-                    <span className="stat-label">Upside/Downside</span>
-                    <span className={`stat-value ${mid > currentPrice ? 'positive' : 'negative'}`}>
-                        {mid > currentPrice ? '+' : ''}{((mid - currentPrice) / currentPrice * 100).toFixed(1)}%
-                    </span>
+                    <span className="stat-label">Methods blended</span>
+                    <span className="stat-value neutral">{r.confidence?.methodCount ?? 0}</span>
                 </div>
                 <div className="gauge-stat">
-                    <span className="stat-label">Methods Used</span>
-                    <span className="stat-value neutral">{methodCount || 0}</span>
+                    <span className="stat-label">Model agreement</span>
+                    <span className="stat-value neutral">{r.confidence?.level ?? 'N/A'}</span>
                 </div>
             </div>
+            {onOpenDetails && <button className="fv-link-btn" onClick={onOpenDetails}>See full valuation →</button>}
         </div>
     );
 }

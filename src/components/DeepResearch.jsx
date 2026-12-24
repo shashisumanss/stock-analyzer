@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { fmtMoney, isNum } from '../utils/format';
 
 function ScoreBar({ score, max = 10 }) {
     const pct = Math.min(100, (score / max) * 100);
@@ -17,11 +18,12 @@ function RatingBadge({ rating }) {
 }
 
 function VerdictTag({ verdict }) {
+    if (!verdict || verdict === 'N/A') return <span className="dr-verdict-tag">N/A</span>;
     const cls = verdict === 'Cheap' ? 'cheap' : verdict === 'Expensive' ? 'expensive' : 'fair';
     return <span className={`dr-verdict-tag dr-verdict-${cls}`}>{verdict}</span>;
 }
 
-export default function DeepResearch({ ticker }) {
+export default function DeepResearch({ ticker, currency = 'USD' }) {
     const [data, setData] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
@@ -93,12 +95,15 @@ export default function DeepResearch({ ticker }) {
                 </div>
                 <div className="dr-rating-right">
                     <div className="dr-price-target">
-                        <span className="dr-pt-label">Price Target</span>
-                        <span className="dr-pt-value">${rb.targetPrice}</span>
-                        <span className={`dr-pt-upside ${String(rb.upside).startsWith('+') ? 'positive' : 'negative'}`}>{rb.upside} upside</span>
+                        <span className="dr-pt-label">Fair Value Estimate</span>
+                        <span className="dr-pt-value">{fmtMoney(rb.targetPrice, currency)}</span>
+                        {isNum(rb.upsideValue) && (
+                            <span className={`dr-pt-upside ${rb.upsideValue >= 0 ? 'positive' : 'negative'}`}>{rb.upside} {rb.upsideValue >= 0 ? 'upside' : 'downside'}</span>
+                        )}
                     </div>
                     <div className="dr-current-price">
-                        <span>Current: ${rb.currentPrice}</span>
+                        <span>Current: {fmtMoney(rb.currentPrice, currency)}</span>
+                        {rb.basis && <span className="dr-basis">{rb.basis}</span>}
                     </div>
                 </div>
             </div>
@@ -124,7 +129,7 @@ export default function DeepResearch({ ticker }) {
             <section className="dr-section">
                 <h3 className="dr-section-title">
                     <span className="dr-section-num">02</span>
-                    Revenue Streams
+                    Reported Revenue by Year
                 </h3>
                 <div className="dr-section-body">
                     <div className="dr-revenue-grid">
@@ -266,16 +271,16 @@ export default function DeepResearch({ ticker }) {
                         <div className="dr-val-header-row">
                             <span>Metric</span>
                             <span>Current</span>
-                            <span>5Y Avg</span>
-                            <span>Sector</span>
+                            <span>Peer median</span>
+                            <span>Peer range</span>
                             <span>Verdict</span>
                         </div>
                         {(r.valuation?.metrics || []).map((m, i) => (
                             <div key={i} className="dr-val-row">
                                 <span className="dr-val-name">{m.name}</span>
                                 <span className="dr-val-current">{m.current}</span>
-                                <span>{m.fiveYearAvg}</span>
-                                <span>{m.sectorAvg}</span>
+                                <span>{m.peerMedian}</span>
+                                <span>{m.peerRange}</span>
                                 <VerdictTag verdict={m.verdict} />
                             </div>
                         ))}
@@ -296,7 +301,7 @@ export default function DeepResearch({ ticker }) {
                             <div className="dr-case-header">
                                 <span className="dr-case-icon">🐂</span>
                                 <span className="dr-case-label">Bull Case</span>
-                                <span className="dr-case-target">${r.bullCase?.targetPrice}</span>
+                                <span className="dr-case-target">{fmtMoney(r.bullCase?.targetPrice, currency)}</span>
                             </div>
                             <p className="dr-case-thesis">{r.bullCase?.thesis}</p>
                             <ul className="dr-case-list">
@@ -307,7 +312,7 @@ export default function DeepResearch({ ticker }) {
                             <div className="dr-case-header">
                                 <span className="dr-case-icon">🐻</span>
                                 <span className="dr-case-label">Bear Case</span>
-                                <span className="dr-case-target">${r.bearCase?.targetPrice}</span>
+                                <span className="dr-case-target">{fmtMoney(r.bearCase?.targetPrice, currency)}</span>
                             </div>
                             <p className="dr-case-thesis">{r.bearCase?.thesis}</p>
                             <ul className="dr-case-list">
@@ -330,8 +335,8 @@ export default function DeepResearch({ ticker }) {
             </section>
 
             <div className="dr-footer">
-                <p>Report generated by Clyvanta StockLens AI · {data?.generatedAt ? new Date(data.generatedAt).toLocaleString() : ''}</p>
-                <p className="dr-disclaimer">This report is generated by AI and is for informational purposes only. It does not constitute investment advice. Always conduct your own due diligence before making investment decisions.</p>
+                <p>Generated by Clyvanta StockLens from public market data · {data?.generatedAt ? new Date(data.generatedAt).toLocaleString() : ''}</p>
+                <p className="dr-disclaimer">Scores and ratings come from a rule-based model; the fair value estimate comes from the multi-method valuation on the Fair Value tab. Prose may be refined by an AI model. For research and education only, not investment advice.</p>
             </div>
         </div>
     );

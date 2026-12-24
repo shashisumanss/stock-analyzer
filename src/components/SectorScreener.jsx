@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import AdBanner from './AdBanner';
+import { fmtMoney, fmtCompactMoney, fmtPct, fmtPctPoints, fmtMultiple } from '../utils/format';
 
 // Safe number check — returns true only for actual finite numbers
 const n = (v) => typeof v === 'number' && Number.isFinite(v);
@@ -21,14 +22,6 @@ const SECTOR_ICONS = {
     'Utilities': '💡',
 };
 
-function formatMcap(num) {
-    if (!num) return 'N/A';
-    if (num >= 1e12) return `$${(num / 1e12).toFixed(1)}T`;
-    if (num >= 1e9) return `$${(num / 1e9).toFixed(0)}B`;
-    if (num >= 1e6) return `$${(num / 1e6).toFixed(0)}M`;
-    return `$${num.toLocaleString()}`;
-}
-
 function RangeBar({ position }) {
     const pos = Math.max(0, Math.min(100, position || 0));
     return (
@@ -48,40 +41,40 @@ function RangeBar({ position }) {
 function StockRow({ stock, onClick }) {
     const isPos = (stock.change || 0) >= 0;
     return (
-        <div className="screener-stock-row" onClick={() => onClick(stock.symbol)}>
+        <div className="screener-stock-row" role="button" tabIndex={0} onClick={() => onClick(stock.symbol)} onKeyDown={e => { if (e.key === "Enter") onClick(stock.symbol); }}>
             <div className="stock-row-main">
                 <div className="stock-row-info">
                     <span className="stock-row-symbol">{stock.symbol}</span>
                     <span className="stock-row-name">{stock.name}</span>
                 </div>
                 <div className="stock-row-price-group">
-                    <span className="stock-row-price">${stock.price?.toFixed(2)}</span>
+                    <span className="stock-row-price">{fmtMoney(stock.price)}</span>
                     <span className={`stock-row-change ${isPos ? 'positive' : 'negative'}`}>
-                        {isPos ? '+' : ''}{stock.change?.toFixed(2)}%
+                        {fmtPctPoints(stock.change, 2, { sign: true })}
                     </span>
                 </div>
             </div>
             <div className="stock-row-52w">
                 <RangeBar position={stock.rangePosition} />
                 <div className="stock-row-52w-prices">
-                    <span>${stock.fiftyTwoWeekLow?.toFixed(2)}</span>
-                    <span className="stock-row-mcap">{formatMcap(stock.marketCap)}</span>
-                    <span>${stock.fiftyTwoWeekHigh?.toFixed(2)}</span>
+                    <span>{fmtMoney(stock.fiftyTwoWeekLow)}</span>
+                    <span className="stock-row-mcap">{fmtCompactMoney(stock.marketCap)}</span>
+                    <span>{fmtMoney(stock.fiftyTwoWeekHigh)}</span>
                 </div>
             </div>
             <div className="stock-row-metrics">
                 {n(stock.pctFromHigh) && (
                     <span className={`metric-pill ${stock.pctFromHigh > -5 ? 'near-high' : stock.pctFromHigh < -30 ? 'near-low' : ''}`}>
-                        {stock.pctFromHigh > 0 ? '+' : ''}{stock.pctFromHigh}% from 52W High
+                        {fmtPctPoints(stock.pctFromHigh, 1, { sign: true })} from 52W High
                     </span>
                 )}
                 {n(stock.revenueGrowth) && (
                     <span className={`metric-pill ${stock.revenueGrowth > 0 ? 'positive' : 'negative'}`}>
-                        Rev: {(stock.revenueGrowth * 100).toFixed(1)}%
+                        Rev: {fmtPct(stock.revenueGrowth)}
                     </span>
                 )}
                 {n(stock.trailingPE) && (
-                    <span className="metric-pill">P/E: {stock.trailingPE.toFixed(1)}</span>
+                    <span className="metric-pill">P/E: {fmtMultiple(stock.trailingPE)}</span>
                 )}
             </div>
         </div>
@@ -89,22 +82,20 @@ function StockRow({ stock, onClick }) {
 }
 
 function TopPickCard({ stock, onClick }) {
-    const isPos = (stock.change || 0) >= 0;
-    const upside = stock.targetMeanPrice && stock.price
-        ? ((stock.targetMeanPrice - stock.price) / stock.price * 100).toFixed(1) : null;
+    const upside = n(stock.targetMeanPrice) && stock.price > 0 ? stock.targetMeanPrice / stock.price - 1 : null;
 
     return (
-        <div className="top-pick-card" onClick={() => onClick(stock.symbol)}>
+        <div className="top-pick-card" role="button" tabIndex={0} onClick={() => onClick(stock.symbol)} onKeyDown={e => { if (e.key === "Enter") onClick(stock.symbol); }}>
             <div className="top-pick-header">
                 <div>
                     <span className="top-pick-symbol">{stock.symbol}</span>
                     {stock.recommendationKey && (
-                        <span className={`rec-badge rec-${stock.recommendationKey.replace('_', '-')}`}>
-                            {stock.recommendationKey.replace('_', ' ')}
+                        <span className={`rec-badge rec-${stock.recommendationKey.replaceAll('_', '-')}`}>
+                            {stock.recommendationKey.replaceAll('_', ' ')}
                         </span>
                     )}
                 </div>
-                <span className="top-pick-price">${stock.price?.toFixed(2)}</span>
+                <span className="top-pick-price">{fmtMoney(stock.price)}</span>
             </div>
             <p className="top-pick-name">{stock.name}</p>
             {stock.topPickReason && (
@@ -118,27 +109,27 @@ function TopPickCard({ stock, onClick }) {
                     <div className="tp-metric">
                         <span className="tp-label">Revenue Growth</span>
                         <span className={`tp-value ${stock.revenueGrowth > 0 ? 'positive' : 'negative'}`}>
-                            {(stock.revenueGrowth * 100).toFixed(1)}%
+                            {fmtPct(stock.revenueGrowth)}
                         </span>
                     </div>
                 )}
                 {n(stock.profitMargins) && (
                     <div className="tp-metric">
                         <span className="tp-label">Profit Margin</span>
-                        <span className="tp-value">{(stock.profitMargins * 100).toFixed(1)}%</span>
+                        <span className="tp-value">{fmtPct(stock.profitMargins)}</span>
                     </div>
                 )}
                 {n(stock.returnOnEquity) && (
                     <div className="tp-metric">
                         <span className="tp-label">ROE</span>
-                        <span className="tp-value">{(stock.returnOnEquity * 100).toFixed(1)}%</span>
+                        <span className="tp-value">{fmtPct(stock.returnOnEquity)}</span>
                     </div>
                 )}
-                {upside && (
+                {n(upside) && (
                     <div className="tp-metric">
                         <span className="tp-label">Analyst Upside</span>
-                        <span className={`tp-value ${parseFloat(upside) > 0 ? 'positive' : 'negative'}`}>
-                            {parseFloat(upside) > 0 ? '+' : ''}{upside}%
+                        <span className={`tp-value ${upside >= 0 ? 'positive' : 'negative'}`}>
+                            {fmtPct(upside, 1, { sign: true })}
                         </span>
                     </div>
                 )}
@@ -172,8 +163,8 @@ export default function SectorScreener({ onSelectTicker }) {
         return (
             <div className="screener-loading">
                 <div className="spinner large" />
-                <p>Loading market data across <strong>11 sectors</strong>...</p>
-                <span className="loading-sub">Fetching 100+ stocks — this may take 30-60 seconds</span>
+                <p>Loading market data across sectors...</p>
+                <span className="loading-sub">Fetching about 190 stocks. The first load can take up to a minute.</span>
             </div>
         );
     }
@@ -192,7 +183,7 @@ export default function SectorScreener({ onSelectTicker }) {
     const TABS = [
         { key: 'near52High', label: '📈 Near 52W High', desc: 'Stocks trading closest to their 52-week highs' },
         { key: 'near52Low', label: '📉 Near 52W Low', desc: 'Stocks trading closest to their 52-week lows' },
-        { key: 'topPicks', label: '⭐ Top Picks', desc: 'Best stocks by growth, profitability & analyst rating' },
+        { key: 'topPicks', label: '⭐ Top Picks', desc: 'Highest scores on analyst rating, revenue growth, margin and ROE. A screen, not a recommendation' },
     ];
 
     const activeTabData = TABS.find(t => t.key === activeTab);
@@ -201,7 +192,7 @@ export default function SectorScreener({ onSelectTicker }) {
         <div className="sector-screener">
             <div className="screener-header">
                 <h2>Market Screener</h2>
-                <p>Discover stocks across sectors — 52W highs, lows, and top investment picks</p>
+                <p>Discover stocks across sectors — 52-week highs, lows and top-scoring names</p>
             </div>
 
             {/* View tabs */}
@@ -266,6 +257,7 @@ export default function SectorScreener({ onSelectTicker }) {
 
                     {activeTab === 'topPicks' && (
                         <div className="top-picks-grid">
+                            {sectorData.topPicks.length === 0 && <p className="no-data">Nothing in this group meets the screening criteria.</p>}
                             {sectorData.topPicks.map(stock => (
                                 <TopPickCard key={stock.symbol} stock={stock} onClick={onSelectTicker} />
                             ))}

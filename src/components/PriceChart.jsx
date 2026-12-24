@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import AdBanner from './AdBanner';
+import { fmtMoney, fmtPctPoints } from '../utils/format';
+
+// Daily rows are plain dates: format them in UTC so they don't slip a day in US time zones
+function formatDate(time, long = false) {
+    const intraday = time.includes('T');
+    const opts = intraday ? { month: 'short', day: 'numeric', ...(long ? { hour: 'numeric', minute: '2-digit' } : {}) }
+        : { timeZone: 'UTC', month: 'short', ...(long ? { day: 'numeric', year: 'numeric' } : { day: 'numeric' }) };
+    return new Date(time).toLocaleString('en-US', opts);
+}
 
 const RANGES = [
     { label: '1W', period: '5d', interval: '15m' },
@@ -10,7 +19,7 @@ const RANGES = [
     { label: '5Y', period: '5y', interval: '1wk' },
 ];
 
-function drawChart(canvas, data, hoveredIdx, setHoveredIdx, setPriceInfo) {
+function drawChart(canvas, data, hoveredIdx, setHoveredIdx, setPriceInfo, currency) {
     if (!canvas || !data || data.length === 0) return;
 
     const ctx = canvas.getContext('2d');
@@ -59,7 +68,7 @@ function drawChart(canvas, data, hoveredIdx, setHoveredIdx, setPriceInfo) {
         ctx.fillStyle = 'rgba(255,255,255,0.35)';
         ctx.font = '11px JetBrains Mono, monospace';
         ctx.textAlign = 'left';
-        ctx.fillText(`$${price.toFixed(2)}`, W - PAD_RIGHT + 6, y + 4);
+        ctx.fillText(fmtMoney(price, currency), W - PAD_RIGHT + 6, y + 4);
     }
 
     // Volume bars
@@ -120,10 +129,10 @@ function drawChart(canvas, data, hoveredIdx, setHoveredIdx, setPriceInfo) {
     ctx.textAlign = 'center';
     const labelCount = Math.min(6, data.length);
     for (let i = 0; i < labelCount; i++) {
-        const idx = Math.floor((i / (labelCount - 1)) * (data.length - 1));
+        const idx = Math.floor((i / Math.max(1, labelCount - 1)) * (data.length - 1));
         const x = xScale(idx);
-        const date = new Date(data[idx].time);
-        const label = date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+        const spansYears = new Date(data[data.length - 1].time) - new Date(data[0].time) > 2 * 365 * 864e5;
+        const label = spansYears ? new Date(data[idx].time).toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', year: 'numeric' }) : formatDate(data[idx].time);
         ctx.fillText(label, x, H - 8);
     }
 
@@ -160,7 +169,7 @@ function drawChart(canvas, data, hoveredIdx, setHoveredIdx, setPriceInfo) {
     }
 }
 
-export default function PriceChart({ ticker }) {
+export default function PriceChart({ ticker, currency = 'USD' }) {
     const canvasRef = useRef(null);
     const containerRef = useRef(null);
     const [activeRange, setActiveRange] = useState('1Y');
@@ -171,6 +180,7 @@ export default function PriceChart({ ticker }) {
 
     useEffect(() => {
         const range = RANGES.find(r => r.label === activeRange) || RANGES[4];
+        let stale = false; // ignore a slow response after the range or ticker changed
         setLoading(true);
         setData([]);
         setHoveredIdx(null);
@@ -179,23 +189,25 @@ export default function PriceChart({ ticker }) {
         fetch(`/api/history/${ticker}?range=${range.period}&interval=${range.interval}`)
             .then(async r => { if (!r.ok) throw new Error(await r.text()); return r.json(); })
             .then(d => {
+                if (stale) return;
                 if (Array.isArray(d) && d.length > 0) {
                     setData(d);
                 }
                 setLoading(false);
             })
-            .catch(() => setLoading(false));
+            .catch(() => { if (!stale) setLoading(false); });
+        return () => { stale = true; };
     }, [ticker, activeRange]);
 
     useEffect(() => {
         if (!canvasRef.current || data.length === 0) return;
-        drawChart(canvasRef.current, data, hoveredIdx, setHoveredIdx, setPriceInfo);
+        drawChart(canvasRef.current, data, hoveredIdx, setHoveredIdx, setPriceInfo, currency);
     }, [data, hoveredIdx]);
 
     useEffect(() => {
         const handleResize = () => {
             if (canvasRef.current && data.length > 0) {
-                drawChart(canvasRef.current, data, hoveredIdx, setHoveredIdx, setPriceInfo);
+                drawChart(canvasRef.current, data, hoveredIdx, setHoveredIdx, setPriceInfo, currency);
             }
         };
         window.addEventListener('resize', handleResize);
@@ -237,16 +249,16 @@ export default function PriceChart({ ticker }) {
                     <h3>Price Chart</h3>
                     {priceInfo ? (
                         <div className="chart-crosshair-info">
-                            <span className="crosshair-price">${priceInfo.price.toFixed(2)}</span>
+                            <span className="crosshair-price">{fmtMoney(priceInfo.price, currency)}</span>
                             <span className={`crosshair-change ${priceInfo.change >= 0 ? 'positive' : 'negative'}`}>
-                                {priceInfo.change >= 0 ? '+' : ''}{priceInfo.change.toFixed(2)} ({priceInfo.changePct.toFixed(2)}%)
+                                {priceInfo.change >= 0 ? '+' : ''}{fmtMoney(priceInfo.change, currency)} ({fmtPctPoints(priceInfo.changePct, 2, { sign: true })})
                             </span>
-                            <span className="crosshair-date">{priceInfo.date}</span>
+                            <span className="crosshair-date">{formatDate(priceInfo.date, true)}</span>
                         </div>
                     ) : data.length > 0 ? (
                         <div className="chart-crosshair-info">
                             <span className={`crosshair-change ${totalChange >= 0 ? 'positive' : 'negative'}`}>
-                                {totalChange >= 0 ? '+' : ''}{totalChange.toFixed(2)} ({totalChangePct.toFixed(2)}%) in period
+                                {totalChange >= 0 ? '+' : ''}{fmtMoney(totalChange, currency)} ({fmtPctPoints(totalChangePct, 2, { sign: true })}) in period
                             </span>
                         </div>
                     ) : null}

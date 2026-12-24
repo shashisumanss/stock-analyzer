@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { fmtMoney, fmtUpside, isNum } from '../utils/format';
 
 const RATING_COLORS = {
     'strongBuy': '#22c55e',
@@ -16,7 +17,7 @@ const RATING_LABELS = {
     'strongSell': 'Strong Sell',
 };
 
-export default function AnalystRatings({ ticker }) {
+export default function AnalystRatings({ ticker, currency = 'USD', price }) {
     const [data, setData] = useState(null);
     const [loading, setLoading] = useState(true);
 
@@ -29,9 +30,10 @@ export default function AnalystRatings({ ticker }) {
     }, [ticker]);
 
     if (loading) return <div className="analyst-loading"><div className="spinner" /></div>;
-    if (!data) return null;
+    if (!data) return <div className="analyst-container"><h3>Analyst Ratings</h3><p className="no-data">Analyst data unavailable.</p></div>;
 
-    const recKey = data.recommendationKey?.toLowerCase();
+    // Yahoo sends snake_case (strong_buy); the colour and label maps use camelCase
+    const recKey = data.recommendationKey?.toLowerCase().replace(/_(\w)/g, (_, c) => c.toUpperCase());
     const totalAnalysts = data.numberOfAnalystOpinions || 0;
 
     // Get recommendation breakdown from latest period
@@ -46,7 +48,11 @@ export default function AnalystRatings({ ticker }) {
     const totalCounts = Object.values(counts).reduce((a, b) => a + b, 0);
 
     // Calculate consensus percentage
-    const buyPct = totalCounts > 0 ? ((counts.strongBuy + counts.buy) / totalCounts * 100).toFixed(0) : 0;
+    const buyPct = totalCounts > 0 ? Math.round((counts.strongBuy + counts.buy) / totalCounts * 100) : 0;
+    if (totalCounts === 0 && !totalAnalysts && !isNum(data.targetMeanPrice)) {
+        return <div className="analyst-container"><h3>Analyst Ratings</h3><p className="no-data">No analyst coverage for this security.</p></div>;
+    }
+    const money = (v) => fmtMoney(v, currency, isNum(v) && v >= 100 ? 0 : 2);
 
     // Target price
     const targetLow = data.targetLowPrice;
@@ -83,7 +89,7 @@ export default function AnalystRatings({ ticker }) {
                     </div>
                     <div className="consensus-label">
                         <span className="consensus-text" style={{ color: RATING_COLORS[recKey] || '#eab308' }}>
-                            {RATING_LABELS[recKey] || recKey || 'N/A'}
+                            {RATING_LABELS[recKey] || 'N/A'}
                         </span>
                         <span className="consensus-count">{totalAnalysts} analyst{totalAnalysts !== 1 ? 's' : ''}</span>
                     </div>
@@ -124,23 +130,23 @@ export default function AnalystRatings({ ticker }) {
             </div>
 
             {/* Target price range */}
-            {targetLow != null && targetHigh != null && (
+            {isNum(targetLow) && isNum(targetHigh) && (
                 <div className="target-price-section">
                     <h4>Price Target</h4>
                     <div className="target-bar-container">
                         <div className="target-labels">
-                            <span className="target-low">${targetLow?.toFixed(0)}</span>
-                            <span className="target-mean">${(targetMedian || targetMean)?.toFixed(0)}</span>
-                            <span className="target-high">${targetHigh?.toFixed(0)}</span>
+                            <span className="target-low">{money(targetLow)}</span>
+                            <span className="target-mean">{money(targetMedian ?? targetMean)}</span>
+                            <span className="target-high">{money(targetHigh)}</span>
                         </div>
                         <div className="target-bar">
                             <div className="target-range" style={{
                                 left: '0%',
                                 width: '100%',
                             }} />
-                            {targetMean && (
+                            {isNum(targetMean) && targetHigh > targetLow && (
                                 <div className="target-marker mean" style={{
-                                    left: `${((targetMean - targetLow) / (targetHigh - targetLow)) * 100}%`,
+                                    left: `${Math.min(100, Math.max(0, ((targetMean - targetLow) / (targetHigh - targetLow)) * 100))}%`,
                                 }} />
                             )}
                         </div>
@@ -149,6 +155,9 @@ export default function AnalystRatings({ ticker }) {
                             <span>Median</span>
                             <span>High</span>
                         </div>
+                        {isNum(price) && isNum(targetMean) && (
+                            <p className="target-upside">Mean target {money(targetMean)} · {fmtUpside(targetMean, price)} vs. current price</p>
+                        )}
                     </div>
                 </div>
             )}

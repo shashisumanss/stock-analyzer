@@ -1,20 +1,14 @@
 import { useState, useEffect } from 'react';
+import { fmtMoney, fmtCompactMoney, isNum } from '../utils/format';
 
-function formatValue(val, type) {
-    if (val == null) return 'N/A';
-    if (type === 'revenue') {
-        if (Math.abs(val) >= 1e12) return `$${(val / 1e12).toFixed(1)}T`;
-        if (Math.abs(val) >= 1e9) return `$${(val / 1e9).toFixed(1)}B`;
-        if (Math.abs(val) >= 1e6) return `$${(val / 1e6).toFixed(0)}M`;
-        return `$${val.toFixed(0)}`;
-    }
-    return `$${val.toFixed(2)}`;
+function formatValue(val, type, currency) {
+    return type === 'revenue' ? fmtCompactMoney(val, currency) : fmtMoney(val, currency);
 }
 
-function BarChart({ data, type, label }) {
+function BarChart({ data, type, label, currency }) {
     if (!data || data.length === 0) return null;
 
-    const values = data.map(d => d.value).filter(v => v != null);
+    const values = data.map(d => d.value).filter(isNum);
     if (values.length === 0) return null;
     const maxVal = Math.max(...values.map(Math.abs));
     if (maxVal === 0) return null;
@@ -28,7 +22,7 @@ function BarChart({ data, type, label }) {
                     const isEstimate = item.type === 'estimate';
                     return (
                         <div key={i} className="bar-col">
-                            <div className="bar-value">{formatValue(item.value, type)}</div>
+                            <div className="bar-value">{formatValue(item.value, type, currency)}</div>
                             <div className="bar-track">
                                 <div
                                     className={`bar-fill ${isEstimate ? 'estimate' : 'actual'} ${item.value < 0 ? 'negative' : ''}`}
@@ -62,17 +56,17 @@ export default function ForecastCharts({ ticker }) {
     if (loading) return <div className="forecast-loading"><div className="spinner" /></div>;
     if (!data) return null;
 
-    const revenueData = (data.revenueHistory || []).filter(d => d.value != null);
-    const epsData = (data.epsHistory || []).filter(d => d.value != null);
+    const revenueData = (data.revenueHistory || []).filter(d => isNum(d.value));
+    const epsData = (data.epsHistory || []).filter(d => isNum(d.value));
 
     if (revenueData.length === 0 && epsData.length === 0) return null;
 
     return (
         <div className="forecast-container">
-            <h3>Forecasts & Estimates</h3>
+            <h3>Fiscal-Year Actuals & Consensus</h3>
             <div className="forecast-grid">
-                <BarChart data={revenueData} type="revenue" label="Revenue" />
-                <BarChart data={epsData} type="eps" label="Earnings Per Share (EPS)" />
+                <BarChart data={revenueData} type="revenue" label={`Revenue${data.revenueCurrency && data.revenueCurrency !== data.epsCurrency ? ` (${data.revenueCurrency})` : ''}`} currency={data.revenueCurrency} />
+                <BarChart data={epsData} type="eps" label="EPS (actuals: net income ÷ avg. shares)" currency={data.epsCurrency} />
             </div>
         </div>
     );

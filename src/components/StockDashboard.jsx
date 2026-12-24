@@ -1,10 +1,12 @@
 import React, { useState, useEffect, Suspense } from 'react';
 import MetricCard from './MetricCard';
 import FairValueGauge from './FairValueGauge';
+import FairValuePanel from './FairValuePanel';
 import Scorecard from './Scorecard';
 import ProsCons from './ProsCons';
 import AdBanner from './AdBanner';
 import NewsTab from './NewsTab';
+import { fmtMoney, fmtCompactMoney, fmtCompact, fmtPct, fmtPctPoints, fmtMultiple, fmtNum, isNum } from '../utils/format';
 
 // Lazy load heavy components
 const PriceChart = React.lazy(() => import('./PriceChart'));
@@ -13,26 +15,30 @@ const ForecastCharts = React.lazy(() => import('./ForecastCharts'));
 const PeerComparison = React.lazy(() => import('./PeerComparison'));
 const DeepResearch = React.lazy(() => import('./DeepResearch'));
 
-function formatLargeNumber(num) {
-    if (num == null) return 'N/A';
-    if (Math.abs(num) >= 1e12) return `$${(num / 1e12).toFixed(2)}T`;
-    if (Math.abs(num) >= 1e9) return `$${(num / 1e9).toFixed(2)}B`;
-    if (Math.abs(num) >= 1e6) return `$${(num / 1e6).toFixed(0)}M`;
-    return `$${num.toLocaleString()}`;
-}
-
-function formatPercent(val) {
-    if (val == null) return 'N/A';
-    return `${(val * 100).toFixed(2)}%`;
-}
-
 const TABS = ['Overview', 'Fair Value', 'Financials', 'News', 'Peers', 'AI Analysis', 'Deep Research'];
+
+// Fetch JSON and turn non-2xx or {error} bodies into a readable Error
+async function fetchJson(url) {
+    const r = await fetch(url);
+    const text = await r.text();
+    let body;
+    try { body = JSON.parse(text); } catch { throw new Error(r.ok ? 'Unexpected response from server' : `Server error (${r.status})`); }
+    if (!r.ok || body?.error) throw new Error(body?.error || `Server error (${r.status})`);
+    return body;
+}
+
+function FairValueStatus({ state, children }) {
+    if (state === 'loading') return <div className="section-card fv-status"><div className="spinner" /><p>Building valuation: peer multiples, DCF and scenarios…</p></div>;
+    if (state === 'error') return <div className="section-card fv-status"><p className="no-data">Fair value could not be calculated right now. Try again in a minute.</p></div>;
+    return children;
+}
 
 export default function StockDashboard({ ticker, onBack }) {
     const [activeTab, setActiveTab] = useState('Overview');
     const [quote, setQuote] = useState(null);
     const [financials, setFinancials] = useState(null);
     const [fairValue, setFairValue] = useState(null);
+    const [fairValueState, setFairValueState] = useState('loading');
     const [aiAnalysis, setAiAnalysis] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
@@ -42,28 +48,38 @@ export default function StockDashboard({ ticker, onBack }) {
         setError(null);
         setActiveTab('Overview');
 
+        let stale = false; // ignore responses for a ticker the user has left
+        setAiAnalysis(null);
+        setFairValue(null);
+        setFairValueState('loading');
+
         Promise.all([
-            fetch(`/api/quote/${ticker}`).then(async r => { if (!r.ok) throw new Error(await r.text()); return r.json(); }),
-            fetch(`/api/financials/${ticker}`).then(async r => { if (!r.ok) throw new Error(await r.text()); return r.json(); }),
-            fetch(`/api/fair-value/${ticker}`).then(async r => { if (!r.ok) throw new Error(await r.text()); return r.json(); }),
+            fetchJson(`/api/quote/${ticker}`),
+            fetchJson(`/api/financials/${ticker}`).catch(() => null), // funds and new listings may have none
         ])
-            .then(([q, f, fv]) => {
-                if (q.error) throw new Error(q.error);
+            .then(([q, f]) => {
+                if (stale) return;
                 setQuote(q);
                 setFinancials(f);
-                setFairValue(fv);
                 setLoading(false);
             })
             .catch(err => {
+                if (stale) return;
                 setError(err.message);
                 setLoading(false);
             });
 
+        // Fair value needs peer data and takes longer: load it without blocking the dashboard
+        fetchJson(`/api/fair-value/${ticker}`)
+            .then(fv => { if (!stale) { setFairValue(fv); setFairValueState('ready'); } })
+            .catch(() => { if (!stale) setFairValueState('error'); });
+
         // Load AI analysis in background
         fetch(`/api/ai-analysis/${ticker}`)
             .then(async r => { if (!r.ok) throw new Error(await r.text()); return r.json(); })
-            .then(setAiAnalysis)
-            .catch(() => { });
+            .then(d => { if (!stale) setAiAnalysis(d); })
+            .catch(() => { if (!stale) setAiAnalysis({ failed: true }); });
+        return () => { stale = true; };
     }, [ticker]);
 
     if (loading) {
@@ -72,7 +88,7 @@ export default function StockDashboard({ ticker, onBack }) {
                 <div className="loading-content">
                     <div className="spinner large" />
                     <p>Analyzing <strong>{ticker}</strong>...</p>
-                    <span className="loading-sub">Fetching financials, calculating fair value</span>
+                    <span className="loading-sub">Fetching quote and financials</span>
                 </div>
             </div>
         );
@@ -108,10 +124,12 @@ export default function StockDashboard({ ticker, onBack }) {
                     <p className="stock-company-name">{quote?.longName || quote?.shortName}</p>
                 </div>
                 <div className="stock-header-right">
-                    <span className="stock-price">${quote?.price?.toFixed(2)}</span>
-                    <span className={`stock-change ${isPositive ? 'positive' : 'negative'}`}>
-                        {isPositive ? '▲' : '▼'} ${Math.abs(quote?.change || 0).toFixed(2)} ({Math.abs(quote?.changePercent || 0).toFixed(2)}%)
-                    </span>
+                    <span className="stock-price">{fmtMoney(quote?.price, quote?.currency)}</span>
+                    {isNum(quote?.change) && (
+                        <span className={`stock-change ${isPositive ? 'positive' : 'negative'}`}>
+                            {isPositive ? '▲' : '▼'} {fmtMoney(Math.abs(quote.change), quote?.currency)} ({fmtPctPoints(Math.abs(quote.changePercent ?? 0))})
+                        </span>
+                    )}
                     <span className="stock-currency">{quote?.currency}</span>
                 </div>
             </div>
@@ -135,10 +153,10 @@ export default function StockDashboard({ ticker, onBack }) {
             <div className="tab-content">
                 <Suspense fallback={<div className="dashboard-loading"><div className="loading-content"><div className="spinner large" /></div></div>}>
                     {activeTab === 'Overview' && (
-                        <OverviewTab quote={quote} financials={financials} fairValue={fairValue} ticker={ticker} />
+                        <OverviewTab quote={quote} financials={financials} fairValue={fairValue} fairValueState={fairValueState} ticker={ticker} onOpenFairValue={() => setActiveTab('Fair Value')} />
                     )}
                     {activeTab === 'Fair Value' && (
-                        <FairValueTab fairValue={fairValue} quote={quote} />
+                        <FairValueStatus state={fairValueState}><FairValueTab fairValue={fairValue} /></FairValueStatus>
                     )}
                     {activeTab === 'Financials' && (
                         <FinancialsTab financials={financials} />
@@ -147,13 +165,13 @@ export default function StockDashboard({ ticker, onBack }) {
                         <NewsTab ticker={ticker} />
                     )}
                     {activeTab === 'Peers' && (
-                        <PeersTab ticker={ticker} quote={quote} />
+                        <PeersTab ticker={ticker} quote={quote} financials={financials} />
                     )}
                     {activeTab === 'AI Analysis' && (
                         <AITab analysis={aiAnalysis} />
                     )}
                     {activeTab === 'Deep Research' && (
-                        <DeepResearch ticker={ticker} />
+                        <DeepResearch ticker={ticker} currency={quote?.currency} />
                     )}
                 </Suspense>
             </div>
@@ -162,18 +180,19 @@ export default function StockDashboard({ ticker, onBack }) {
 }
 
 /* ─── Overview Tab ─── */
-function OverviewTab({ quote, financials, fairValue, ticker }) {
+function OverviewTab({ quote, financials, fairValue, fairValueState, ticker, onOpenFairValue }) {
+    const cur = quote?.currency || 'USD';
     const fd = financials?.financialData || {};
 
     return (
         <div className="overview-tab">
             {/* Price Chart */}
-            <PriceChart ticker={ticker} />
+            <PriceChart ticker={ticker} currency={cur} />
 
             {/* Fair Value + Scorecard row */}
             <div className="overview-analysis-row">
                 <div className="overview-fair-value">
-                    <FairValueGauge fairValue={fairValue} currentPrice={quote?.price} />
+                    <FairValueStatus state={fairValueState}><FairValueGauge fairValue={fairValue} onOpenDetails={onOpenFairValue} /></FairValueStatus>
                 </div>
                 <div className="overview-scorecard">
                     <Scorecard quote={quote} financials={financials} />
@@ -185,7 +204,7 @@ function OverviewTab({ quote, financials, fairValue, ticker }) {
 
             {/* Analyst Ratings + Forecasts */}
             <div className="overview-analyst-row">
-                <AnalystRatings ticker={ticker} />
+                <AnalystRatings ticker={ticker} currency={quote?.currency} price={quote?.price} />
                 <ForecastCharts ticker={ticker} />
             </div>
 
@@ -193,14 +212,14 @@ function OverviewTab({ quote, financials, fairValue, ticker }) {
             <div className="section-card">
                 <h3>Key Metrics</h3>
                 <div className="metrics-grid">
-                    <MetricCard label="Market Cap" value={formatLargeNumber(quote?.marketCap)} />
-                    <MetricCard label="P/E Ratio" value={quote?.trailingPE?.toFixed(2) || 'N/A'} />
-                    <MetricCard label="Forward P/E" value={quote?.forwardPE?.toFixed(2) || 'N/A'} />
-                    <MetricCard label="EPS (TTM)" value={quote?.eps ? `$${quote.eps.toFixed(2)}` : 'N/A'} />
-                    <MetricCard label="Forward EPS" value={quote?.forwardEps ? `$${quote.forwardEps.toFixed(2)}` : 'N/A'} />
-                    <MetricCard label="P/B Ratio" value={quote?.priceToBook?.toFixed(2) || 'N/A'} />
-                    <MetricCard label="Beta" value={quote?.beta?.toFixed(2) || 'N/A'} />
-                    <MetricCard label="Div. Yield" value={quote?.dividendYield ? formatPercent(quote.dividendYield) : 'None'} />
+                    <MetricCard label="Market Cap" value={fmtCompactMoney(quote?.marketCap, cur)} />
+                    <MetricCard label="P/E Ratio" value={fmtMultiple(quote?.trailingPE, 2)} />
+                    <MetricCard label="Forward P/E" value={fmtMultiple(quote?.forwardPE, 2)} />
+                    <MetricCard label="EPS (TTM)" value={fmtMoney(quote?.eps, cur)} />
+                    <MetricCard label="Forward EPS" value={fmtMoney(quote?.forwardEps, cur)} />
+                    <MetricCard label="P/B Ratio" value={fmtMultiple(quote?.priceToBook, 2)} />
+                    <MetricCard label="Beta" value={fmtNum(quote?.beta, 2)} />
+                    <MetricCard label="Div. Yield" value={isNum(quote?.dividendYield) && quote.dividendYield > 0 ? fmtPct(quote.dividendYield, 2) : 'None'} />
                 </div>
             </div>
 
@@ -208,14 +227,14 @@ function OverviewTab({ quote, financials, fairValue, ticker }) {
             <div className="section-card">
                 <h3>Trading Data</h3>
                 <div className="metrics-grid">
-                    <MetricCard label="Open" value={quote?.open ? `$${quote.open.toFixed(2)}` : 'N/A'} />
-                    <MetricCard label="Day High" value={quote?.dayHigh ? `$${quote.dayHigh.toFixed(2)}` : 'N/A'} />
-                    <MetricCard label="Day Low" value={quote?.dayLow ? `$${quote.dayLow.toFixed(2)}` : 'N/A'} />
-                    <MetricCard label="52W High" value={quote?.fiftyTwoWeekHigh ? `$${quote.fiftyTwoWeekHigh.toFixed(2)}` : 'N/A'} />
-                    <MetricCard label="52W Low" value={quote?.fiftyTwoWeekLow ? `$${quote.fiftyTwoWeekLow.toFixed(2)}` : 'N/A'} />
-                    <MetricCard label="Volume" value={quote?.volume?.toLocaleString() || 'N/A'} />
-                    <MetricCard label="Avg Volume" value={quote?.avgVolume?.toLocaleString() || 'N/A'} />
-                    <MetricCard label="50D Avg" value={quote?.fiftyDayAverage ? `$${quote.fiftyDayAverage.toFixed(2)}` : 'N/A'} />
+                    <MetricCard label="Open" value={fmtMoney(quote?.open, cur)} />
+                    <MetricCard label="Day High" value={fmtMoney(quote?.dayHigh, cur)} />
+                    <MetricCard label="Day Low" value={fmtMoney(quote?.dayLow, cur)} />
+                    <MetricCard label="52W High" value={fmtMoney(quote?.fiftyTwoWeekHigh, cur)} />
+                    <MetricCard label="52W Low" value={fmtMoney(quote?.fiftyTwoWeekLow, cur)} />
+                    <MetricCard label="Volume" value={fmtCompact(quote?.volume)} />
+                    <MetricCard label="Avg Volume" value={fmtCompact(quote?.avgVolume)} />
+                    <MetricCard label="50D Avg" value={fmtMoney(quote?.fiftyDayAverage, cur)} />
                 </div>
             </div>
         </div>
@@ -223,55 +242,10 @@ function OverviewTab({ quote, financials, fairValue, ticker }) {
 }
 
 /* ─── Fair Value Tab ─── */
-function FairValueTab({ fairValue, quote }) {
-    if (!fairValue) return <p className="no-data">Fair value data not available</p>;
-
-    // Convert methods object { dcf: {...}, graham: {...} } to array
-    const methodsObj = fairValue.methods || {};
-    const methodsList = Object.entries(methodsObj).map(([key, data]) => ({
-        name: data.label || key,
-        value: data.value,
-        assumptions: data.assumptions || null,
-    })).filter(m => m.value != null);
-
+function FairValueTab({ fairValue }) {
     return (
         <div className="fair-value-tab">
-            <FairValueGauge fairValue={fairValue} currentPrice={quote?.price} />
-
-            {methodsList.length > 0 && (
-                <div className="section-card">
-                    <h3>Valuation Methods</h3>
-                    <div className="methods-grid">
-                        {methodsList.map((method, i) => (
-                            <div key={i} className="method-card">
-                                <div className="method-header">
-                                    <h4>{method.name}</h4>
-                                    <span className={`method-value ${method.value > quote?.price ? 'undervalued' : 'overvalued'}`}>
-                                        ${method.value?.toFixed(2)}
-                                    </span>
-                                </div>
-                                <div className="method-diff">
-                                    {method.value && quote?.price && (
-                                        <span className={method.value > quote.price ? 'positive' : 'negative'}>
-                                            {((method.value - quote.price) / quote.price * 100).toFixed(1)}% {method.value > quote.price ? 'upside' : 'downside'}
-                                        </span>
-                                    )}
-                                </div>
-                                {method.assumptions && (
-                                    <div className="method-assumptions">
-                                        {Object.entries(method.assumptions).map(([k, v]) => (
-                                            <div key={k} className="assumption-row">
-                                                <span className="assumption-label">{k}:</span>
-                                                <span className="assumption-value">{typeof v === 'number' ? v.toFixed(2) : String(v)}</span>
-                                            </div>
-                                        ))}
-                                    </div>
-                                )}
-                            </div>
-                        ))}
-                    </div>
-                </div>
-            )}
+            <FairValuePanel fairValue={fairValue} />
         </div>
     );
 }
@@ -285,6 +259,9 @@ function FinancialsTab({ financials }) {
     const incomeQuarterly = financials?.quarterlyIncome || [];
     const cashflow = financials?.cashflowStatement || [];
     const balanceSheet = financials?.balanceSheet || [];
+    const fc = fd.financialCurrency || 'USD';
+    const formatLargeNumber = (v) => fmtCompactMoney(v, fc);
+    const formatPercent = (v) => fmtPct(v, 2);
 
     const incomeData = view === 'annual' ? incomeAnnual : incomeQuarterly;
 
@@ -294,18 +271,18 @@ function FinancialsTab({ financials }) {
             <div className="section-card">
                 <h3>Financial Health</h3>
                 <div className="metrics-grid">
-                    <MetricCard label="Revenue" value={formatLargeNumber(fd.totalRevenue)} trend={fd.revenueGrowth != null && !isNaN(fd.revenueGrowth) ? fd.revenueGrowth * 100 : null} />
-                    <MetricCard label="Gross Margin" value={fd.grossMargins != null ? formatPercent(fd.grossMargins) : 'N/A'} />
-                    <MetricCard label="Profit Margin" value={fd.profitMargins != null ? formatPercent(fd.profitMargins) : 'N/A'} />
-                    <MetricCard label="Operating Margin" value={fd.operatingMargins != null ? formatPercent(fd.operatingMargins) : 'N/A'} />
+                    <MetricCard label="Revenue" value={formatLargeNumber(fd.totalRevenue)} trend={isNum(fd.revenueGrowth) ? fd.revenueGrowth * 100 : null} />
+                    <MetricCard label="Gross Margin" value={formatPercent(fd.grossMargins)} />
+                    <MetricCard label="Profit Margin" value={formatPercent(fd.profitMargins)} />
+                    <MetricCard label="Operating Margin" value={formatPercent(fd.operatingMargins)} />
                     <MetricCard label="EBITDA" value={formatLargeNumber(fd.ebitda)} />
                     <MetricCard label="Free Cash Flow" value={formatLargeNumber(fd.freeCashflow)} />
-                    <MetricCard label="ROE" value={fd.returnOnEquity != null ? formatPercent(fd.returnOnEquity) : 'N/A'} />
-                    <MetricCard label="ROA" value={fd.returnOnAssets != null ? formatPercent(fd.returnOnAssets) : 'N/A'} />
+                    <MetricCard label="ROE" value={formatPercent(fd.returnOnEquity)} />
+                    <MetricCard label="ROA" value={formatPercent(fd.returnOnAssets)} />
                     <MetricCard label="Total Debt" value={formatLargeNumber(fd.totalDebt)} />
                     <MetricCard label="Total Cash" value={formatLargeNumber(fd.totalCash)} />
-                    <MetricCard label="Debt/Equity" value={fd.debtToEquity?.toFixed(1) || 'N/A'} />
-                    <MetricCard label="Current Ratio" value={fd.currentRatio?.toFixed(2) || 'N/A'} />
+                    <MetricCard label="Debt/Equity" value={isNum(fd.debtToEquity) ? fmtPct(fd.debtToEquity / 100, 1) : 'N/A'} />
+                    <MetricCard label="Current Ratio" value={fmtNum(fd.currentRatio, 2)} />
                 </div>
             </div>
 
@@ -336,16 +313,13 @@ function FinancialsTab({ financials }) {
                                     { key: 'operatingIncome', label: 'Operating Income' },
                                     { key: 'netIncome', label: 'Net Income' },
                                     { key: 'ebitda', label: 'EBITDA' },
-                                    { key: 'dilutedEps', label: 'EPS (Diluted)' },
-                                ].map(row => (
+                                    { key: 'eps', label: 'EPS (net income ÷ avg. shares)' },
+                                ].filter(row => incomeData.some(s => isNum(s[row.key]))).map(row => (
                                     <tr key={row.key}>
                                         <td className="metric-label">{row.label}</td>
                                         {incomeData.map((s, i) => (
                                             <td key={i}>
-                                                {row.key === 'dilutedEps' || row.key === 'basicEps'
-                                                    ? s[row.key] != null ? `$${s[row.key].toFixed(2)}` : 'N/A'
-                                                    : s[row.key] != null ? formatLargeNumber(s[row.key]) : 'N/A'
-                                                }
+                                                {row.key === 'eps' ? fmtMoney(s[row.key], fc) : formatLargeNumber(s[row.key])}
                                             </td>
                                         ))}
                                     </tr>
@@ -381,7 +355,7 @@ function FinancialsTab({ financials }) {
                                     <tr key={row.key}>
                                         <td className="metric-label">{row.label}</td>
                                         {cashflow.map((s, i) => (
-                                            <td key={i}>{s[row.key] != null ? formatLargeNumber(s[row.key]) : 'N/A'}</td>
+                                            <td key={i}>{formatLargeNumber(s[row.key])}</td>
                                         ))}
                                     </tr>
                                 ))}
@@ -417,7 +391,7 @@ function FinancialsTab({ financials }) {
                                     <tr key={row.key}>
                                         <td className="metric-label">{row.label}</td>
                                         {balanceSheet.map((s, i) => (
-                                            <td key={i}>{s[row.key] != null ? formatLargeNumber(s[row.key]) : 'N/A'}</td>
+                                            <td key={i}>{formatLargeNumber(s[row.key])}</td>
                                         ))}
                                     </tr>
                                 ))}
@@ -431,10 +405,10 @@ function FinancialsTab({ financials }) {
 }
 
 /* ─── Peers Tab ─── */
-function PeersTab({ ticker, quote }) {
+function PeersTab({ ticker, quote, financials }) {
     return (
         <div className="peers-tab">
-            <PeerComparison ticker={ticker} quote={quote} />
+            <PeerComparison ticker={ticker} quote={quote} financials={financials} />
         </div>
     );
 }
@@ -448,6 +422,10 @@ function AITab({ analysis }) {
                 <p>Loading AI analysis...</p>
             </div>
         );
+    }
+
+    if (analysis.failed) {
+        return <div className="section-card"><p className="no-data">Analysis is unavailable right now. Try again in a minute.</p></div>;
     }
 
     if (!analysis.available) {
@@ -477,8 +455,8 @@ function AITab({ analysis }) {
                 <div className={`ai-rating-badge ${getRatingClass(a.rating)}`}>
                     {a.rating}
                 </div>
-                {a.confidenceLevel && <span className="ai-confidence">Confidence: {a.confidenceLevel}</span>}
-                {a.targetPrice && <span className="ai-target">Target: ${a.targetPrice}</span>}
+                {a.confidenceLevel && <span className="ai-confidence">Model agreement: {a.confidenceLevel}</span>}
+                {isNum(a.targetPrice) && <span className="ai-target">Fair value: {fmtMoney(a.targetPrice, a.currency)}</span>}
             </div>
 
             {/* Summary */}
