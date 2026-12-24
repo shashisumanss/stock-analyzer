@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import AdBanner from './AdBanner';
 import { fmtMoney, fmtPctPoints } from '../utils/format';
 
 // Daily rows are plain dates: format them in UTC so they don't slip a day in US time zones
@@ -297,10 +296,6 @@ export default function PriceChart({ ticker, currency = 'USD' }) {
                         onPointerCancel={handlePointerLeave}
                     />
                 )}
-            </div>
-
-            <div className="mt-4">
-                <AdBanner dataAdSlot="1092837465" />
             </div>
         </div>
     );

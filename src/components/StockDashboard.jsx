@@ -4,7 +4,6 @@ import FairValueGauge from './FairValueGauge';
 import FairValuePanel from './FairValuePanel';
 import Scorecard from './Scorecard';
 import ProsCons from './ProsCons';
-import AdBanner from './AdBanner';
 import NewsTab from './NewsTab';
 import { fmtMoney, fmtCompactMoney, fmtCompact, fmtPct, fmtPctPoints, fmtMultiple, fmtNum, isNum } from '../utils/format';
 
@@ -141,8 +140,6 @@ export default function StockDashboard({ ticker, onBack }) {
                     <span className="stock-currency">{quote?.currency}</span>
                 </div>
             </div>
-
-            <AdBanner dataAdSlot="5432109876" />
 
             {/* Tab navigation */}
             <div className="tab-nav" ref={tabNavRef}>

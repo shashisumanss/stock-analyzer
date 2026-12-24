@@ -4064,9 +4064,6 @@ body {
 .tp-reason-text { white-space: normal; overflow: visible; }
 .tp-reason-icon { display: none; }
 
-/* AdSense marks a slot "unfilled" when it has no ad to show; don't leave a blank gap */
-.ad-container:has(> ins[data-ad-status="unfilled"]) { display: none; }
-
 /* ── Touch and small screens ─────────────────────────────────── */
 @media (max-width: 768px), (pointer: coarse) {
   .tab-btn, .back-btn, .range-btn, .ticker-chip, .sector-pill, .screener-view-tab,

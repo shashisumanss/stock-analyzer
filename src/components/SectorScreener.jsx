@@ -1,5 +1,4 @@
 import { useState, useEffect, useRef } from 'react';
-import AdBanner from './AdBanner';
 import { fmtMoney, fmtCompactMoney, fmtPct, fmtPctPoints, fmtMultiple } from '../utils/format';
 
 // Safe number check — returns true only for actual finite numbers
@@ -213,10 +212,6 @@ export default function SectorScreener({ onSelectTicker, onReady }) {
             {activeTabData && (
                 <p className="screener-tab-desc">{activeTabData.desc}</p>
             )}
-
-            <div className="my-4">
-                <AdBanner dataAdSlot="5938472910" />
-            </div>
 
             {/* Sector pills */}
             <div className="sector-pills" ref={pillsRef}>
