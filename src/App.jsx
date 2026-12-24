@@ -2,6 +2,7 @@ import { useState, useRef, useLayoutEffect } from 'react';
 import SearchBar from './components/SearchBar';
 import StockDashboard from './components/StockDashboard';
 import SectorScreener from './components/SectorScreener';
+import { AccountButton, AccountMessage, SignInDialog, Watchlist } from './components/Account';
 
 function ClyvantaLogo({ size = 28 }) {
     return (
@@ -52,7 +53,10 @@ function App() {
                         <ClyvantaLogo size={30} />
                         <h1>Clyvanta StockLens</h1>
                     </div>
-                    <p className="tagline">AI-Powered Stock Analysis</p>
+                    <div className="header-right">
+                        <p className="tagline">AI-Powered Stock Analysis</p>
+                        <AccountButton />
+                    </div>
                 </div>
             </header>
 
@@ -70,6 +74,8 @@ function App() {
                         </div>
                         <SearchBar onSelect={handleSelectTicker} />
 
+                        <Watchlist onSelect={handleSelectTicker} />
+
                         {/* Sector Screener */}
                         <SectorScreener onSelectTicker={handleSelectTicker} onReady={() => { if (homeScroll.current) window.scrollTo(0, homeScroll.current); homeScroll.current = 0; }} />
                     </div>
@@ -80,6 +86,9 @@ function App() {
                     />
                 )}
             </main>
+
+            <SignInDialog />
+            <AccountMessage />
 
             <footer className="app-footer">
                 <p>Powered by Clyvanta StockLens · Data from Yahoo Finance (delayed ~15 min) · For informational purposes only — not financial advice.</p>

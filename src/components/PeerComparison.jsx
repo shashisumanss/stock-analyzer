@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { StarButton } from './Account';
 import { fmtMoney, fmtCompactMoney, fmtPct, fmtMultiple, fmtNum, isNum } from '../utils/format';
 
 const METRICS = [
@@ -69,9 +70,12 @@ export default function PeerComparison({ ticker, quote, financials }) {
                         {allStocks.map(stock => (
                             <tr key={stock.symbol} className={stock.isCurrent ? 'current-stock' : ''}>
                                 <td className="sticky-col">
-                                    <div className="peer-name-cell">
-                                        <span className="peer-symbol">{stock.symbol}</span>
-                                        <span className="peer-company-name">{stock.name}</span>
+                                    <div className="peer-cell-with-star">
+                                        <StarButton symbol={stock.symbol} />
+                                        <div className="peer-name-cell">
+                                            <span className="peer-symbol">{stock.symbol}</span>
+                                            <span className="peer-company-name">{stock.name}</span>
+                                        </div>
                                     </div>
                                 </td>
                                 <td>{fmtMoney(stock.price, stock.currency)}</td>

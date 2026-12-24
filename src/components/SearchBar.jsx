@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
+import { StarButton } from './Account';
 
 const POPULAR_TICKERS = [
     { symbol: 'AAPL', name: 'Apple' },
@@ -123,17 +124,19 @@ export default function SearchBar({ onSelect }) {
                 {showDropdown && (
                     <div className="search-dropdown">
                         {results.map((result, i) => (
-                            <button
-                                key={result.symbol}
-                                type="button"
-                                className={`search-result ${i === highlightIndex ? 'highlighted' : ''}`}
-                                onClick={() => handleSelect(result.symbol)}
-                                onMouseEnter={() => setHighlightIndex(i)}
-                            >
-                                <span className="result-symbol">{result.symbol}</span>
-                                <span className="result-name">{result.name}</span>
-                                <span className="result-exchange">{result.exchange}</span>
-                            </button>
+                            <div key={result.symbol} className="search-result-row">
+                                <button
+                                    type="button"
+                                    className={`search-result ${i === highlightIndex ? 'highlighted' : ''}`}
+                                    onClick={() => handleSelect(result.symbol)}
+                                    onMouseEnter={() => setHighlightIndex(i)}
+                                >
+                                    <span className="result-symbol">{result.symbol}</span>
+                                    <span className="result-name">{result.name}</span>
+                                    <span className="result-exchange">{result.exchange}</span>
+                                </button>
+                                <StarButton symbol={result.symbol} />
+                            </div>
                         ))}
                     </div>
                 )}

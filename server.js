@@ -7,6 +7,7 @@ import { resolve, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { valueCompany, defaultAssumptions } from './valuation.js';
 import { rankCategory, PENNY_MAX_PRICE } from './screener.js';
+import { registerAccounts, firestoreStore, memoryStore } from './accounts.js';
 import YahooFinance from 'yahoo-finance2';
 import NodeCache from 'node-cache';
 
@@ -1322,6 +1323,39 @@ app.get('/api/search/:query', handleAsync(async (req, res) => {
         res.json([]);
     }
 }));
+
+// ─── Sign-in and watchlists ──────────────────────────────────
+// Off unless FIREBASE_PROJECT_ID and FIREBASE_API_KEY are set, so the app runs without them
+async function accountOptions() {
+    const { FIREBASE_PROJECT_ID: projectId, FIREBASE_API_KEY: apiKey, FIREBASE_AUTH_EMULATOR_HOST: emulator } = process.env;
+    if (!projectId || !apiKey) return {};
+    const [{ initializeApp }, { getAuth }] = await Promise.all([import('firebase-admin/app'), import('firebase-admin/auth')]);
+    const auth = getAuth(initializeApp({ projectId }));
+    // With the local sign-in emulator anyone can sign in, so keep those lists away from the real database
+    const store = emulator ? memoryStore() : firestoreStore((await import('firebase-admin/firestore')).getFirestore());
+    return {
+        config: {
+            apiKey, projectId, emulator: emulator || undefined,
+            authDomain: process.env.FIREBASE_AUTH_DOMAIN || `${projectId}.firebaseapp.com`,
+            providers: (process.env.AUTH_PROVIDERS || 'google').split(',').map(p => p.trim()).filter(p => ['google', 'apple'].includes(p)),
+        },
+        verify: async (token) => (await auth.verifyIdToken(token)).uid,
+        store,
+    };
+}
+
+async function watchlistQuotes(symbols) {
+    const rows = await withRetry(() => yahooFinance.quote(symbols, { return: 'array' }));
+    return rows.filter(q => q?.symbol && Number.isFinite(q.regularMarketPrice)).map(q => ({
+        symbol: q.symbol,
+        name: q.shortName || q.longName || q.symbol,
+        price: q.regularMarketPrice,
+        changePercent: q.regularMarketChangePercent ?? null,
+        currency: q.currency || 'USD',
+    }));
+}
+
+registerAccounts(app, { ...(await accountOptions()), getQuotes: watchlistQuotes });
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 

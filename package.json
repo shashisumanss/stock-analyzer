@@ -21,6 +21,8 @@
     "dotenv": "^16.4.7",
     "express": "^4.21.1",
     "express-rate-limit": "^8.7.6",
+    "firebase": "^13.5.1",
+    "firebase-admin": "^14.7.0",
     "lightweight-charts": "^5.1.0",
     "node-cache": "^5.1.2",
     "react": "^18.3.1",

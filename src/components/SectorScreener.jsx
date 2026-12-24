@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
+import { StarButton } from './Account';
 import { fmtMoney, fmtCompactMoney, fmtPct, fmtPctPoints, fmtMultiple } from '../utils/format';
 
 // Safe number check — returns true only for actual finite numbers
@@ -29,6 +30,7 @@ function StockRow({ stock, onClick, nearLow = false }) {
         <div className="screener-stock-row" role="button" tabIndex={0} onClick={() => onClick(stock.symbol)} onKeyDown={e => { if (e.key === "Enter") onClick(stock.symbol); }}>
             <div className="stock-row-main">
                 <div className="stock-row-info">
+                    <StarButton symbol={stock.symbol} />
                     <span className="stock-row-symbol">{stock.symbol}</span>
                     <span className="stock-row-name">{stock.name}</span>
                 </div>
@@ -80,7 +82,7 @@ function TopPickCard({ stock, onClick }) {
                         </span>
                     )}
                 </div>
-                <span className="top-pick-price">{fmtMoney(stock.price)}</span>
+                <span className="top-pick-price"><StarButton symbol={stock.symbol} />{fmtMoney(stock.price)}</span>
             </div>
             <p className="top-pick-name">{stock.name}</p>
             {stock.topPickReason && (

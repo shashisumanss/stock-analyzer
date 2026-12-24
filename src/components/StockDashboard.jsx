@@ -5,6 +5,7 @@ import FairValuePanel from './FairValuePanel';
 import Scorecard from './Scorecard';
 import ProsCons from './ProsCons';
 import NewsTab from './NewsTab';
+import { StarButton } from './Account';
 import { fmtMoney, fmtCompactMoney, fmtCompact, fmtPct, fmtPctPoints, fmtMultiple, fmtNum, isNum } from '../utils/format';
 
 // Lazy load heavy components
@@ -125,6 +126,7 @@ export default function StockDashboard({ ticker, onBack }) {
                 <div className="stock-header-left">
                     <div className="stock-title-row">
                         <h1 className="stock-symbol">{quote?.symbol}</h1>
+                        <StarButton symbol={quote?.symbol} className="large" />
                         <span className="exchange-badge">{quote?.exchange}</span>
                         {quote?.sector && <span className="sector-badge">{quote.sector}</span>}
                     </div>
