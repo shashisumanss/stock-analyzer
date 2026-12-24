@@ -34,6 +34,104 @@ function handleAsync(fn) {
     };
 }
 
+// ─── Financial statements ────────────────────────────────────
+// Yahoo stopped filling quoteSummary's statement modules (incomeStatementHistory,
+// cashflowStatementHistory, balanceSheetHistory) in Nov 2024. fundamentalsTimeSeries
+// is the replacement. Rows come back oldest-first; we return newest-first.
+const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const firstNum = (...vals) => { for (const v of vals) { const n = num(v); if (n != null) return n; } return null; };
+
+async function fetchTimeSeries(ticker, type, module, yearsBack) {
+    const period1 = new Date();
+    period1.setFullYear(period1.getFullYear() - yearsBack);
+    try {
+        const rows = await yahooFinance.fundamentalsTimeSeries(ticker, { period1, type, module }, { validateResult: false });
+        return (rows || [])
+            .filter(r => r && r.date)
+            .sort((a, b) => new Date(b.date) - new Date(a.date));
+    } catch (err) {
+        console.error(`fundamentalsTimeSeries ${ticker} ${type}/${module}:`, err.message);
+        return [];
+    }
+}
+
+const toIso = (d) => (d instanceof Date ? d.toISOString() : new Date(d).toISOString());
+
+function mapIncome(r) {
+    const totalRevenue = firstNum(r.totalRevenue, r.operatingRevenue);
+    const costOfRevenue = num(r.costOfRevenue);
+    return {
+        endDate: toIso(r.date),
+        totalRevenue,
+        grossProfit: firstNum(r.grossProfit, totalRevenue != null && costOfRevenue != null ? totalRevenue - costOfRevenue : null),
+        operatingIncome: num(r.operatingIncome),
+        netIncome: firstNum(r.netIncome, r.netIncomeCommonStockholders, r.netIncomeContinuousOperations),
+        ebitda: firstNum(r.EBITDA, r.normalizedEBITDA),
+        totalExpenses: num(r.totalExpenses),
+        costOfRevenue,
+        sga: num(r.sellingGeneralAndAdministration),
+        rnd: num(r.researchAndDevelopment),
+    };
+}
+
+function mapCashflow(r) {
+    const operatingCashFlow = firstNum(r.operatingCashFlow, r.cashFlowFromContinuingOperatingActivities);
+    const capex = num(r.capitalExpenditure);
+    return {
+        endDate: toIso(r.date),
+        operatingCashFlow,
+        // Prefer Yahoo's own FCF; only derive it when both parts exist (avoids NaN)
+        freeCashFlow: firstNum(r.freeCashFlow, operatingCashFlow != null && capex != null ? operatingCashFlow + capex : null),
+        capitalExpenditure: capex,
+        endCashPosition: num(r.endCashPosition),
+        issuanceOfDebt: num(r.issuanceOfDebt),
+        shareRepurchase: num(r.repurchaseOfCapitalStock),
+        dividendsPaid: firstNum(r.cashDividendsPaid, r.commonStockDividendPaid),
+    };
+}
+
+function mapBalance(r) {
+    const cash = firstNum(r.cashAndCashEquivalents, r.cashFinancial);
+    const totalDebt = num(r.totalDebt);
+    return {
+        endDate: toIso(r.date),
+        totalAssets: num(r.totalAssets),
+        totalLiabilities: num(r.totalLiabilitiesNetMinorityInterest),
+        totalEquity: firstNum(r.stockholdersEquity, r.commonStockEquity, r.totalEquityGrossMinorityInterest),
+        totalDebt,
+        cashAndEquivalents: cash,
+        cashAndShortTermInvestments: firstNum(r.cashCashEquivalentsAndShortTermInvestments, cash),
+        netDebt: firstNum(r.netDebt, totalDebt != null && cash != null ? totalDebt - cash : null),
+        currentAssets: num(r.currentAssets),
+        currentLiabilities: num(r.currentLiabilities),
+        longTermDebt: num(r.longTermDebt),
+        commonEquity: num(r.commonStockEquity),
+    };
+}
+
+// A row of module 'all' holds income, balance and cash-flow fields together.
+const hasAny = (r, keys) => keys.some(k => num(r[k]) != null);
+
+async function getStatements(ticker, { quarterly = true } = {}) {
+    const cacheKey = `statements_${ticker}_${quarterly}`;
+    if (cache.has(cacheKey)) return cache.get(cacheKey);
+
+    const [annual, quarterlyRows] = await Promise.all([
+        fetchTimeSeries(ticker, 'annual', 'all', 5),
+        quarterly ? fetchTimeSeries(ticker, 'quarterly', 'financials', 2) : Promise.resolve([]),
+    ]);
+
+    const result = {
+        incomeStatement: annual.filter(r => hasAny(r, ['totalRevenue', 'operatingRevenue', 'netIncome'])).slice(0, 4).map(mapIncome),
+        quarterlyIncome: quarterlyRows.filter(r => hasAny(r, ['totalRevenue', 'operatingRevenue', 'netIncome'])).slice(0, 5).map(mapIncome),
+        cashflowStatement: annual.filter(r => hasAny(r, ['operatingCashFlow', 'freeCashFlow', 'cashFlowFromContinuingOperatingActivities'])).slice(0, 4).map(mapCashflow),
+        balanceSheet: annual.filter(r => hasAny(r, ['totalAssets'])).slice(0, 4).map(mapBalance),
+    };
+
+    cache.set(cacheKey, result, 3600);
+    return result;
+}
+
 // ─── Quote ───────────────────────────────────────────────────
 app.get('/api/quote/:ticker', handleAsync(async (req, res) => {
     const ticker = req.params.ticker.toUpperCase();
@@ -78,9 +176,11 @@ app.get('/api/financials/:ticker', handleAsync(async (req, res) => {
     const cacheKey = `financials_${ticker}`;
     if (cache.has(cacheKey)) return res.json(cache.get(cacheKey));
 
-    // 'financialData', 'defaultKeyStatistics', 'summaryDetail', 'incomeStatementHistory', 'cashflowStatementHistory', 'balanceSheetHistory'
-    const modules = ['financialData', 'defaultKeyStatistics', 'summaryDetail', 'incomeStatementHistory', 'incomeStatementHistoryQuarterly', 'cashflowStatementHistory', 'balanceSheetHistory'];
-    const data = await yahooFinance.quoteSummary(ticker, { modules });
+    const modules = ['financialData', 'defaultKeyStatistics', 'summaryDetail'];
+    const [data, statements] = await Promise.all([
+        yahooFinance.quoteSummary(ticker, { modules }),
+        getStatements(ticker),
+    ]);
 
     // Fallback logic mapping Yahoo Finance Node JS object structure back to Python expectation structure
     const financialData = data.financialData || {};
@@ -91,7 +191,7 @@ app.get('/api/financials/:ticker', handleAsync(async (req, res) => {
         financialData: {
             totalRevenue: financialData.totalRevenue,
             revenueGrowth: financialData.revenueGrowth,
-            grossProfits: financialData.grossMargins, // Fallback mapping
+            grossProfits: financialData.grossProfits,
             profitMargins: financialData.profitMargins,
             operatingMargins: financialData.operatingMargins,
             grossMargins: financialData.grossMargins,
@@ -125,48 +225,7 @@ app.get('/api/financials/:ticker', handleAsync(async (req, res) => {
             dividendYield: summaryDetail.dividendYield,
             payoutRatio: summaryDetail.payoutRatio
         },
-        incomeStatement: (data.incomeStatementHistory?.incomeStatementHistory || []).map(inc => ({
-            endDate: inc.endDate?.toISOString() || inc.endDate,
-            totalRevenue: inc.totalRevenue,
-            grossProfit: inc.grossProfit,
-            operatingIncome: inc.operatingIncome,
-            netIncome: inc.netIncomeFromContinuingOps, // Closest match
-            ebitda: inc.ebit, // Closest proxy if ebitda missing
-            totalExpenses: inc.totalOperatingExpenses,
-            costOfRevenue: inc.costOfRevenue,
-            sga: inc.sellingGeneralAdministrative,
-            rnd: inc.researchDevelopment
-        })),
-        quarterlyIncome: (data.incomeStatementHistoryQuarterly?.incomeStatementHistory || []).map(inc => ({
-            endDate: inc.endDate?.toISOString() || inc.endDate,
-            totalRevenue: inc.totalRevenue,
-            grossProfit: inc.grossProfit,
-            operatingIncome: inc.operatingIncome,
-            netIncome: inc.netIncomeFromContinuingOps
-        })),
-        cashflowStatement: (data.cashflowStatementHistory?.cashflowStatements || []).map(cf => ({
-            endDate: cf.endDate?.toISOString() || cf.endDate,
-            operatingCashFlow: cf.totalCashFromOperatingActivities,
-            freeCashFlow: cf.totalCashFromOperatingActivities + (cf.capitalExpenditures || 0), // Rough calc
-            capitalExpenditure: cf.capitalExpenditures,
-            endCashPosition: cf.changeInCash, // Approximation
-            issuanceOfDebt: cf.issuanceOfDebt,
-            shareRepurchase: cf.repurchaseOfStock,
-            dividendsPaid: cf.dividendsPaid
-        })),
-        balanceSheet: (data.balanceSheetHistory?.balanceSheetStatements || []).map(bs => ({
-            endDate: bs.endDate?.toISOString() || bs.endDate,
-            totalAssets: bs.totalAssets,
-            totalLiabilities: bs.totalLiab,
-            totalEquity: bs.totalStockholderEquity,
-            totalDebt: (bs.shortLongTermDebt || 0) + (bs.longTermDebt || 0),
-            cashAndEquivalents: bs.cash,
-            cashAndShortTermInvestments: (bs.cash || 0) + (bs.shortTermInvestments || 0),
-            currentAssets: bs.totalCurrentAssets,
-            currentLiabilities: bs.totalCurrentLiabilities,
-            longTermDebt: bs.longTermDebt,
-            commonEquity: bs.totalStockholderEquity
-        }))
+        ...statements
     };
 
     cache.set(cacheKey, mapped, 3600); // 1 hour
@@ -644,10 +703,11 @@ app.get('/api/deep-research/:ticker', handleAsync(async (req, res) => {
     const cacheKey = `deep_research_${ticker}`;
     if (cache.has(cacheKey)) return res.json(cache.get(cacheKey));
 
-    const modules = ['financialData', 'assetProfile', 'incomeStatementHistory', 'balanceSheetHistory', 'cashflowStatementHistory'];
-    const [quoteRaw, data] = await Promise.all([
+    const modules = ['financialData', 'assetProfile'];
+    const [quoteRaw, data, statements] = await Promise.all([
         yahooFinance.quote(ticker).catch(() => ({})),
-        yahooFinance.quoteSummary(ticker, { modules }).catch(() => ({}))
+        yahooFinance.quoteSummary(ticker, { modules }).catch(() => ({})),
+        getStatements(ticker, { quarterly: false })
     ]);
 
     const quote = {
@@ -669,11 +729,9 @@ app.get('/api/deep-research/:ticker', handleAsync(async (req, res) => {
     const fd = data.financialData || {};
 
     // Convert old YF objects to what our generator understands
-    const incomeAnnual = (data.incomeStatementHistory?.incomeStatementHistory || []).map(i => ({ netIncome: i.netIncomeFromContinuingOps }));
-    const balanceSheet = (data.balanceSheetHistory?.balanceSheetStatements || []).map(b => ({ totalAssets: b.totalAssets }));
-    const cashflow = (data.cashflowStatementHistory?.cashflowStatements || []).map(c => ({
-        freeCashflow: (c.totalCashFromOperatingActivities || 0) + (c.capitalExpenditures || 0)
-    }));
+    const incomeAnnual = statements.incomeStatement.map(i => ({ netIncome: i.netIncome }));
+    const balanceSheet = statements.balanceSheet.map(b => ({ totalAssets: b.totalAssets }));
+    const cashflow = statements.cashflowStatement.map(c => ({ freeCashflow: c.freeCashFlow }));
 
     // We don't have peer data natively without making 5 more sequential requests here, so we'll mock peers for the report
     const peersData = { peers: [] };
@@ -839,19 +897,19 @@ app.get('/api/screener', handleAsync(async (req, res) => {
         "Financial Services": ["JPM", "BAC", "GS", "MS", "WFC", "C", "BLK", "SCHW", "AXP", "USB", "PNC", "TFC", "COF", "CME", "ICE"],
         "Healthcare": ["JNJ", "UNH", "PFE", "ABBV", "MRK", "TMO", "ABT", "LLY", "BMY", "AMGN", "DHR", "ISRG", "SYK", "MDT", "CVS"],
         "Consumer Cyclical": ["TSLA", "HD", "NKE", "MCD", "SBUX", "TGT", "LOW", "TJX", "BKNG", "GM", "F", "YUM", "CMG", "MAR", "HLT"],
-        "Communication Services": ["GOOGL", "META", "DIS", "NFLX", "CMCSA", "T", "VZ", "TMUS", "CHTR", "SPOT", "EA", "TTWO", "OMC", "IPG"],
-        "Consumer Defensive": ["PG", "KO", "PEP", "WMT", "COST", "CL", "MDLZ", "PM", "MO", "GIS", "K", "HNZ", "SYY", "ADM", "TSN"],
+        "Communication Services": ["GOOGL", "META", "DIS", "NFLX", "CMCSA", "T", "VZ", "TMUS", "CHTR", "SPOT", "TTWO", "OMC"],
+        "Consumer Defensive": ["PG", "KO", "PEP", "WMT", "COST", "CL", "MDLZ", "PM", "MO", "GIS", "SYY", "ADM", "TSN"],
         "Energy": ["XOM", "CVX", "COP", "EOG", "SLB", "MPC", "PSX", "VLO", "OXY", "HAL", "BKR", "KMI", "WMB", "OKE", "TRGP"],
         "Industrials": ["UNP", "HON", "UPS", "BA", "CAT", "DE", "GE", "LMT", "RTX", "WM", "CSX", "NSC", "FDX", "NOC", "GD"],
         "Basic Materials": ["LIN", "APD", "SHW", "ECL", "DD", "NEM", "FCX", "NUE", "VMC", "MLM", "DOW", "LYB", "CTVA", "FMC", "ALB"],
-        "Real Estate": ["AMT", "PLD", "CCI", "EQIX", "SPG", "PSA", "O", "WELL", "DLR", "AVB", "EQR", "INVH", "AMH", "SUI", "ELS"],
+        "Real Estate": ["AMT", "PLD", "CCI", "EQIX", "SPG", "PSA", "O", "WELL", "DLR", "INVH", "AMH", "SUI", "ELS"],
         "Utilities": ["NEE", "DUK", "SO", "D", "AEP", "SRE", "EXC", "XEL", "ED", "WEC", "ES", "PEG", "EIX", "AWK", "WTRG"]
     };
 
     const NEW_SECTORS = {
         "Indexes": ["SPY", "DIA", "QQQ", "IWM", "VOO", "VTI", "IVV", "VUG", "VTV", "VNQ", "XLF", "XLV", "XLK"],
         "AI": ["NVDA", "MSFT", "GOOGL", "AMD", "TSM", "PLTR", "SMCI", "AVGO", "ARM", "CRWD", "HPE", "DELL", "IBM", "META", "AMZN"],
-        "Penny Stocks": ["MVIS", "SENS", "ZOM", "CTRM", "SNDL", "GTE", "NAKD", "BNGO", "NCTY", "IDEX", "TNXP", "SOS", "XSPA", "IZEA", "OGEN"]
+        "Penny Stocks": ["MVIS", "SENS", "CTRM", "SNDL", "GTE", "BNGO", "NCTY", "TNXP", "SOS", "IZEA", "OGEN"]
     };
 
     // Random selection function
@@ -868,7 +926,11 @@ app.get('/api/screener', handleAsync(async (req, res) => {
     Object.values(CATEGORIES_TO_FETCH).forEach(syms => syms.forEach(s => allSymbols.add(s)));
 
     const stockData = {};
-    const fetchPromises = Array.from(allSymbols).map(async (sym) => {
+    // Fetch with a small worker pool: firing ~150 symbols x 2 requests at once
+    // gets the server rate-limited by Yahoo.
+    const SCREENER_CONCURRENCY = 8;
+    const symbolQueue = Array.from(allSymbols);
+    const fetchOne = async (sym) => {
         try {
             const [q, data] = await Promise.all([
                 yahooFinance.quote(sym).catch(() => null),
@@ -893,7 +955,7 @@ app.get('/api/screener', handleAsync(async (req, res) => {
                 industry: q.industry || '',
                 price: price,
                 change: Number((q.regularMarketChangePercent || 0).toFixed(2)),
-                marketCap: q.marketCap || data.defaultKeyStatistics?.totalAssets,
+                marketCap: q.marketCap ?? null,
                 fiftyTwoWeekHigh: high52,
                 fiftyTwoWeekLow: low52,
                 pctFromHigh: Number(pctFromHigh.toFixed(2)),
@@ -915,9 +977,9 @@ app.get('/api/screener', handleAsync(async (req, res) => {
         } catch (e) {
             // Ignore individual fetch errors
         }
-    });
-
-    await Promise.all(fetchPromises);
+    };
+    const worker = async () => { while (symbolQueue.length) await fetchOne(symbolQueue.shift()); };
+    await Promise.all(Array.from({ length: SCREENER_CONCURRENCY }, worker));
 
     const sectors = {};
     const order = ["Indexes", "AI", "Penny Stocks", ...Object.keys(SECTOR_STOCKS_UNIVERSE)];
