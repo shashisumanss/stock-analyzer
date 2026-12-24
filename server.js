@@ -1363,7 +1363,7 @@ async function accountOptions() {
         config: {
             apiKey, projectId, emulator: emulator || undefined,
             authDomain: process.env.FIREBASE_AUTH_DOMAIN || `${projectId}.firebaseapp.com`,
-            providers: (process.env.AUTH_PROVIDERS || 'google').split(',').map(p => p.trim()).filter(p => ['google', 'apple'].includes(p)),
+            providers: (process.env.AUTH_PROVIDERS || 'google').split(',').map(p => p.trim()).filter(p => ['google', 'apple', 'email'].includes(p)),
         },
         verify: async (token) => (await auth.verifyIdToken(token)).uid,
         store,

@@ -4117,6 +4117,11 @@ body {
 .provider-btn { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 48px; border-radius: var(--radius-sm); border: 1px solid #747775; background: #fff; color: #1f1f1f; font-family: inherit; font-size: var(--fs-base); font-weight: 500; cursor: pointer; }
 .provider-btn.apple { background: #000; color: #fff; }
 .provider-btn:disabled { opacity: 0.6; cursor: default; }
+.signin-or { display: flex; align-items: center; gap: 12px; margin: 4px 0; color: var(--text-muted); font-size: var(--fs-sm); }
+.signin-or::before, .signin-or::after { content: ''; flex: 1; height: 1px; background: var(--border-glass-hover); }
+.email-form { display: flex; flex-direction: column; gap: 10px; width: 100%; }
+.email-form input { width: 100%; min-height: 48px; padding: 0 14px; box-sizing: border-box; border-radius: var(--radius-sm); border: 1px solid var(--border-glass-hover); background: var(--bg-primary); color: var(--text-primary); font-family: inherit; font-size: 16px; }
+.provider-btn.email { background: var(--accent-secondary); color: #fff; }
 .signin-cancel { min-height: 44px; background: none; border: 0; color: var(--text-muted); font-family: inherit; font-size: var(--fs-sm); cursor: pointer; }
 .signin-error, .signin-body p.signin-error { color: var(--red); font-size: var(--fs-sm); }
 .account-message { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 50; max-width: calc(100vw - 32px); padding: 12px 16px; border-radius: var(--radius-sm); border: 1px solid var(--red); background: var(--bg-secondary); color: var(--text-primary); font-size: var(--fs-sm); }

@@ -8,6 +8,19 @@ const SIGN_IN_ERRORS = {
     'auth/account-exists-with-different-credential': 'You already have an account with this email through the other sign-in option. Please use that one.',
     'auth/network-request-failed': 'Could not reach the sign-in service. Check your connection and try again.',
 };
+const LINK_ERRORS = {
+    ...SIGN_IN_ERRORS,
+    'auth/invalid-action-code': 'This sign-in link has expired or was already used. Please request a new one.',
+    'auth/expired-action-code': 'This sign-in link has expired. Please request a new one.',
+    'auth/invalid-email': 'That email address does not match this sign-in link. Please check it and try again.',
+    'auth/quota-exceeded': 'Too many sign-in emails have been sent today. Please try again tomorrow or use Google.',
+    'auth/too-many-requests': 'Too many attempts. Please wait a few minutes and try again.',
+};
+const EMAIL_KEY = 'signInEmail'; // so the link can finish signing in without asking for the address again
+const savedEmail = {
+    get: () => { try { return localStorage.getItem(EMAIL_KEY); } catch { return null; } },
+    set: (v) => { try { if (v) localStorage.setItem(EMAIL_KEY, v); else localStorage.removeItem(EMAIL_KEY); } catch { /* asked for again instead */ } },
+};
 const CANCELLED = ['auth/popup-closed-by-user', 'auth/cancelled-popup-request', 'auth/user-cancelled'];
 
 const DEVICE_KEY = 'watchlist';
@@ -36,6 +49,7 @@ export function AccountProvider({ children }) {
     const [items, setItems] = useState(null);           // null until the list has loaded
     const [message, setMessage] = useState(null);
     const [dialog, setDialog] = useState(false);        // whether the sign-in dialog is open
+    const [emailLink, setEmailLink] = useState(null);   // a sign-in link that still needs its email address
     const fb = useRef(null);
 
     // Load the sign-in library up front: opening its pop-up later must happen directly in the click
@@ -51,6 +65,18 @@ export function AccountProvider({ children }) {
             if (cfg.emulator && !instance.emulatorConfig) auth.connectAuthEmulator(instance, `http://${cfg.emulator}`, { disableWarnings: true });
             fb.current = { auth: instance, lib: auth };
             setConfig(cfg);
+            if (auth.isSignInWithEmailLink(instance, window.location.href)) {
+                const link = window.location.href;
+                window.history.replaceState(null, '', window.location.pathname); // the code works once, so keep it out of reloads and history
+                const email = savedEmail.get();
+                if (email) {
+                    await auth.signInWithEmailLink(instance, email, link).then(() => savedEmail.set(null), (err) => setMessage(LINK_ERRORS[err?.code] || 'Sign-in did not work. Please request a new link.'));
+                } else {
+                    setEmailLink(link); // opened on another device: ask which address it was sent to
+                    setDialog(true);
+                }
+                if (stopped) return;
+            }
             off = auth.onAuthStateChanged(instance, (u) => {
                 setUser(u ? { uid: u.uid, name: u.displayName || u.email || 'Your account', email: u.email } : null);
                 setReady(true);
@@ -147,6 +173,28 @@ export function AccountProvider({ children }) {
         }
     };
 
+    const sendEmailLink = async (email) => {
+        const { auth, lib } = fb.current;
+        try {
+            await lib.sendSignInLinkToEmail(auth, email, { url: `${window.location.origin}/`, handleCodeInApp: true });
+            savedEmail.set(email);
+        } catch (err) {
+            throw new Error(err?.code === 'auth/invalid-email' ? 'Please enter a valid email address.' : LINK_ERRORS[err?.code] || 'The email could not be sent. Please try again.');
+        }
+    };
+    const finishEmailLink = async (email) => {
+        const { auth, lib } = fb.current;
+        try {
+            await lib.signInWithEmailLink(auth, email, emailLink);
+            savedEmail.set(null);
+            setEmailLink(null);
+            setDialog(false);
+        } catch (err) {
+            if (/action-code/.test(err?.code)) setEmailLink(null); // a dead link: offer a new one
+            throw new Error(LINK_ERRORS[err?.code] || 'Sign-in did not work. Please try again.');
+        }
+    };
+
     const symbols = useMemo(() => new Set((items || []).map(i => i.symbol)), [items]);
 
     const toggle = async (symbol) => {
@@ -166,7 +214,8 @@ export function AccountProvider({ children }) {
 
     const value = {
         enabled: Boolean(config), providers: config?.providers || [], ready, user, items, symbols, message, dialog,
-        openSignIn: () => setDialog(true), closeSignIn: () => setDialog(false),
+        openSignIn: () => setDialog(true), closeSignIn: () => { setDialog(false); setEmailLink(null); },
+        emailLink: Boolean(emailLink), sendEmailLink, finishEmailLink,
         signIn, signOut: () => fb.current.lib.signOut(fb.current.auth), toggle, add, refresh,
     };
     return <AccountContext.Provider value={value}>{children}</AccountContext.Provider>;

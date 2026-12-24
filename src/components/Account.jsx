@@ -45,12 +45,15 @@ export function AccountButton() {
 }
 
 export function SignInDialog() {
-    const { dialog, closeSignIn, signIn, providers } = useAccount();
+    const { dialog, closeSignIn, signIn, providers, emailLink, sendEmailLink, finishEmailLink } = useAccount();
     const ref = useRef(null);
     const [error, setError] = useState(null);
     const [busy, setBusy] = useState(false);
+    const [email, setEmail] = useState('');
+    const [sentTo, setSentTo] = useState(null);
     useEffect(() => {
         setError(null);
+        setSentTo(null);
         if (dialog && !ref.current.open) ref.current.showModal();
         if (!dialog && ref.current?.open) ref.current.close();
     }, [dialog]);
@@ -60,15 +63,54 @@ export function SignInDialog() {
         try { await signIn(provider); } catch (e) { setError(e.message); }
         setBusy(false);
     };
+    const submitEmail = async (e) => {
+        e.preventDefault();
+        const address = email.trim();
+        setError(null);
+        setBusy(true);
+        try {
+            if (emailLink) await finishEmailLink(address);
+            else { await sendEmailLink(address); setSentTo(address); }
+        } catch (err) { setError(err.message); }
+        setBusy(false);
+    };
+    const emailForm = (label) => (
+        <form className="email-form" onSubmit={submitEmail}>
+            <input type="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="Email address" aria-label="Email address" autoComplete="email" maxLength={254} />
+            <button type="submit" className="provider-btn email" disabled={busy || !email.trim()}>{busy ? 'Please wait…' : label}</button>
+        </form>
+    );
     return (
         <dialog ref={ref} className="signin-dialog" aria-labelledby="signin-title" onClose={closeSignIn} onClick={(e) => { if (e.target === ref.current) closeSignIn(); }}>
             <div className="signin-body">
-                <h2 id="signin-title">Sign in or sign up</h2>
-                <p>Optional: signing in keeps your watchlist with you on every device. New here? Your account is created the first time you sign in.</p>
-                {providers.includes('google') && <button className="provider-btn google" disabled={busy} onClick={() => go('google')}><GoogleLogo /> Continue with Google</button>}
-                {providers.includes('apple') && <button className="provider-btn apple" disabled={busy} onClick={() => go('apple')}><AppleLogo /> Continue with Apple</button>}
+                {emailLink ? (
+                    <>
+                        <h2 id="signin-title">Confirm your email</h2>
+                        <p>Enter the address this sign-in link was sent to.</p>
+                        {emailForm('Finish signing in')}
+                    </>
+                ) : sentTo ? (
+                    <>
+                        <h2 id="signin-title">Check your email</h2>
+                        <p role="status">We sent a sign-in link to <strong>{sentTo}</strong>. Open it on this device to finish. If it hasn't arrived in a few minutes, look in your spam folder.</p>
+                        <button className="signin-cancel" onClick={() => setSentTo(null)}>Use a different email</button>
+                    </>
+                ) : (
+                    <>
+                        <h2 id="signin-title">Sign in or sign up</h2>
+                        <p>Optional: signing in keeps your watchlist with you on every device. New here? Your account is created the first time you sign in.</p>
+                        {providers.includes('google') && <button className="provider-btn google" disabled={busy} onClick={() => go('google')}><GoogleLogo /> Continue with Google</button>}
+                        {providers.includes('apple') && <button className="provider-btn apple" disabled={busy} onClick={() => go('apple')}><AppleLogo /> Continue with Apple</button>}
+                        {providers.includes('email') && (
+                            <>
+                                {providers.length > 1 && <div className="signin-or">or</div>}
+                                {emailForm('Email me a sign-in link')}
+                            </>
+                        )}
+                    </>
+                )}
                 {error && <p className="signin-error" role="alert">{error}</p>}
-                <button className="signin-cancel" onClick={closeSignIn}>Not now</button>
+                <button className="signin-cancel" onClick={closeSignIn}>{sentTo ? 'Close' : 'Not now'}</button>
             </div>
         </dialog>
     );
